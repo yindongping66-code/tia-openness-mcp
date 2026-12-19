@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "tia-portal-v20": {
+      "command": "C:\\Tools\\tia-openness-mcp\\app\\TiaMcp.Server.exe",
+      "args": [],
+      "env": {
+        "TIA_MCP_WORKER": "C:\\Tools\\tia-openness-mcp\\app\\TiaMcp.Worker.exe",
+        "TIA_MCP_TIMEOUT_SEC": "600"
+      }
+    }
+  }
+}
