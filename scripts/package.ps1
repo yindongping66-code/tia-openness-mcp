@@ -1,9 +1,9 @@
 param(
-    [string]$Version = '0.1.0',
+    [string]$Version = '0.2.0-dev',
     [switch]$SkipVerify
 )
 # 打包发布：dist\tia-openness-mcp-v<Version>-win-x64\ + 同名 zip
-# 用法: pwsh -File scripts\package.ps1 [-Version 0.1.0] [-SkipVerify]
+# 用法: pwsh -File scripts\package.ps1 [-Version 0.2.0-dev] [-SkipVerify]
 $ErrorActionPreference = 'Stop'
 
 $repo = Split-Path $PSScriptRoot -Parent
@@ -47,7 +47,7 @@ if ($LASTEXITCODE -ne 0) { throw 'dotnet build MockWorker 失败' }
 Copy-Item -Path (Join-Path $repo 'mock\TiaMcp.MockWorker\bin\Release\net8.0\*') -Destination (New-Item -ItemType Directory -Force -Path (Join-Path $stage 'mock')) -Force
 
 # 4) 文档 / 配置 / 脚本 / README
-foreach ($d in @('docs', 'config')) {
+foreach ($d in @('docs', 'config', 'tests')) {
     $dst = New-Item -ItemType Directory -Force -Path (Join-Path $stage $d)
     Copy-Item -Path (Join-Path $repo "$d\*") -Destination $dst -Force
 }

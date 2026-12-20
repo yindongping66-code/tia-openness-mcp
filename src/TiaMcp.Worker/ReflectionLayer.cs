@@ -1,0 +1,2164 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Text;
+using System.Text.RegularExpressions;
+using Newtonsoft.Json.Linq;
+using Siemens.Engineering;
+using Siemens.Engineering.SW;
+
+namespace TiaMcp.Worker
+{
+    /// <summary>
+    /// Conservative reflection helpers. Only public instance members of Siemens
+    /// engineering objects are ever touched; no arbitrary assembly loading, no
+    /// type construction (except FileInfo/DirectoryInfo/enum values), no static
+    /// or internal members, no credential members. Unknown members produce
+    /// structured UNSUPPORTED/gap results instead of invented API calls.
+    /// </summary>
+    internal static class Reflect
+    {
+        private static readonly HashSet<string> DeniedMembers = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "Parent", "Project", "TiaPortal", "Assembly", "Type", "Handle",
+            "Password", "Credentials", "Credential", "Secret", "Token"
+        };
+
+        public static bool IsDeniedMember(string member)
+        {
+            if (string.IsNullOrEmpty(member)) return true;
+            if (member.StartsWith("_")) return true;
+            if (DeniedMembers.Contains(member)) return true;
+            if (Guard.IsCredentialLikeMember(member)) return true;
+            return false;
+        }
+
+        public static string NameOf(object obj)
+        {
+            if (obj == null) return null;
+            var v = TryGetProperty(obj, "Name");
+            return v == null ? null : v.ToString();
+        }
+
+        public static string TypeNameOf(object obj)
+        {
+            return obj == null ? null : obj.GetType().FullName;
+        }
+
+        public static bool IsSiemensType(Type t)
+        {
+            return t != null && t.Namespace != null &&
+                   t.Namespace.StartsWith("Siemens.Engineering", StringComparison.Ordinal);
+        }
+
+        public static PropertyInfo FindProperty(object obj, string name)
+        {
+            if (obj == null || string.IsNullOrEmpty(name)) return null;
+            try
+            {
+                var prop = obj.GetType().GetProperty(name,
+                    BindingFlags.Public | BindingFlags.Instance);
+                if (prop == null || prop.GetIndexParameters().Length > 0) return null;
+                return prop;
+            }
+            catch (AmbiguousMatchException)
+            {
+                foreach (var prop in obj.GetType().GetProperties(BindingFlags.Public | BindingFlags.Instance))
+                {
+                    if (prop.Name == name && prop.GetIndexParameters().Length == 0)
+                        return prop;
+                }
+                return null;
+            }
+            catch { return null; }
+        }
+
+        public static object TryGetProperty(object obj, string name)
+        {
+            var prop = FindProperty(obj, name);
+            if (prop == null || !prop.CanRead) return null;
+            try { return prop.GetValue(obj, null); }
+            catch { return null; }
+        }
+
+        public static bool IsEnumerable(object obj)
+        {
+            return obj is IEnumerable && !(obj is string);
+        }
+
+        public static List<object> Enumerate(object obj, int cap)
+        {
+            var list = new List<object>();
+            var enumerable = obj as IEnumerable;
+            if (enumerable == null || obj is string) return list;
+            foreach (var item in enumerable)
+            {
+                list.Add(item);
+                if (list.Count >= cap) break;
+            }
+            return list;
+        }
+
+        public static int? CollectionCount(object obj)
+        {
+            if (obj == null) return null;
+            var count = TryGetProperty(obj, "Count");
+            if (count is int) return (int)count;
+            if (IsEnumerable(obj))
+            {
+                int n = 0;
+                foreach (var item in (IEnumerable)obj)
+                {
+                    n++;
+                    if (n > 100000) break;
+                }
+                return n;
+            }
+            return null;
+        }
+
+        public static bool IsScalarType(Type t)
+        {
+            if (t == null) return false;
+            var u = Nullable.GetUnderlyingType(t) ?? t;
+            return u.IsPrimitive || u.IsEnum || u == typeof(string) ||
+                   u == typeof(decimal) || u == typeof(DateTime) || u == typeof(Guid);
+        }
+
+        /// <summary>Serialize a value without recursing into engineering objects.</summary>
+        public static JToken SerializeValue(object value, int depth)
+        {
+            if (value == null) return JValue.CreateNull();
+            var t = value.GetType();
+            if (value is string) return new JValue(Guard.Truncate((string)value, 4000));
+            if (value is bool) return new JValue((bool)value);
+            if (value is byte || value is sbyte || value is short || value is ushort ||
+                value is int || value is uint || value is long)
+                return new JValue(Convert.ToInt64(value));
+            if (value is ulong) return new JValue((ulong)value);
+            if (value is float || value is double || value is decimal)
+                return new JValue(Convert.ToDouble(value));
+            if (t.IsEnum) return new JValue(value.ToString());
+            if (value is DateTime) return new JValue(Guard.IsoUtc(((DateTime)value).ToUniversalTime()));
+            if (value is FileInfo) return new JValue(((FileInfo)value).FullName);
+            if (value is DirectoryInfo) return new JValue(((DirectoryInfo)value).FullName);
+            if (value is Guid) return new JValue(value.ToString());
+            if (IsEnumerable(value))
+            {
+                if (depth > 2)
+                    return new JObject { ["type"] = t.FullName, ["count"] = CollectionCount(value) };
+                var arr = new JArray();
+                foreach (var item in Enumerate(value, 50))
+                    arr.Add(SerializeValue(item, depth + 1));
+                return arr;
+            }
+            // Engineering or other object: identity summary only, no recursion.
+            var summary = new JObject { ["type"] = t.FullName };
+            var name = NameOf(value);
+            if (name != null) summary["name"] = name;
+            else summary["value"] = Guard.Truncate(value.ToString(), 500);
+            return summary;
+        }
+
+        public static JObject ScalarAttributes(object obj, int cap)
+        {
+            var result = new JObject();
+            if (obj == null) return result;
+            foreach (var prop in obj.GetType().GetProperties(BindingFlags.Public | BindingFlags.Instance))
+            {
+                if (result.Count >= cap) break;
+                if (prop.GetIndexParameters().Length > 0 || !prop.CanRead) continue;
+                if (IsDeniedMember(prop.Name)) continue;
+                if (!IsScalarType(prop.PropertyType)) continue;
+                object v;
+                try { v = prop.GetValue(obj, null); }
+                catch { continue; }
+                result[prop.Name] = SerializeValue(v, 0);
+            }
+            return result;
+        }
+
+        /// <summary>Dynamic attribute read via GetAttribute(string), when the object exposes it.</summary>
+        public static object TryGetDynamicAttribute(object obj, string attribute)
+        {
+            if (obj == null || string.IsNullOrEmpty(attribute)) return null;
+            try
+            {
+                var method = FindMethod(obj, "GetAttribute", 1);
+                if (method == null) return null;
+                var param = method.GetParameters()[0];
+                if (param.ParameterType != typeof(string)) return null;
+                return method.Invoke(obj, new object[] { attribute });
+            }
+            catch { return null; }
+        }
+
+        public static bool HasDynamicAttributeAccessor(object obj)
+        {
+            return obj != null && FindMethod(obj, "GetAttribute", 1) != null &&
+                   FindMethod(obj, "SetAttribute", 2) != null;
+        }
+
+        public static MethodInfo FindMethod(object obj, string name, int argCount)
+        {
+            if (obj == null) return null;
+            foreach (var m in obj.GetType().GetMethods(BindingFlags.Public | BindingFlags.Instance))
+            {
+                if (m.Name != name || m.IsStatic || m.IsGenericMethodDefinition) continue;
+                if (m.GetParameters().Length != argCount) continue;
+                return m;
+            }
+            return null;
+        }
+
+        public static List<MethodInfo> FindMethods(object obj, string name)
+        {
+            var list = new List<MethodInfo>();
+            if (obj == null) return list;
+            foreach (var m in obj.GetType().GetMethods(BindingFlags.Public | BindingFlags.Instance))
+            {
+                if (m.Name != name || m.IsStatic || m.IsGenericMethodDefinition) continue;
+                list.Add(m);
+            }
+            return list;
+        }
+
+        public static bool TryDelete(object obj)
+        {
+            try
+            {
+                var method = FindMethod(obj, "Delete", 0);
+                if (method == null || !IsSiemensType(method.DeclaringType)) return false;
+                method.Invoke(obj, null);
+                return true;
+            }
+            catch { return false; }
+        }
+
+        /// <summary>Export(FileInfo, ExportOptions) or Export(FileInfo) via reflection.</summary>
+        public static bool TryExport(object obj, string path)
+        {
+            try
+            {
+                foreach (var method in FindMethods(obj, "Export"))
+                {
+                    if (!IsSiemensType(method.DeclaringType)) continue;
+                    var ps = method.GetParameters();
+                    if (ps.Length == 2 && ps[0].ParameterType == typeof(FileInfo) && ps[1].ParameterType.IsEnum)
+                    {
+                        object option = EnumValueOrFirst(ps[1].ParameterType, "WithDefaults");
+                        if (option == null) continue;
+                        method.Invoke(obj, new object[] { new FileInfo(path), option });
+                        return true;
+                    }
+                    if (ps.Length == 1 && ps[0].ParameterType == typeof(FileInfo))
+                    {
+                        method.Invoke(obj, new object[] { new FileInfo(path) });
+                        return true;
+                    }
+                }
+                return false;
+            }
+            catch { return false; }
+        }
+
+        public static object EnumValueOrFirst(Type enumType, string preferred)
+        {
+            try
+            {
+                if (!enumType.IsEnum) return null;
+                foreach (var name in Enum.GetNames(enumType))
+                    if (string.Equals(name, preferred, StringComparison.OrdinalIgnoreCase))
+                        return Enum.Parse(enumType, name);
+                var values = Enum.GetValues(enumType);
+                return values.Length > 0 ? values.GetValue(0) : null;
+            }
+            catch { return null; }
+        }
+
+        public static Type FindSiemensType(object anchor, string fullName)
+        {
+            if (anchor == null || string.IsNullOrEmpty(fullName)) return null;
+            if (!fullName.StartsWith("Siemens.Engineering.", StringComparison.Ordinal)) return null;
+            try
+            {
+                var asm = anchor.GetType().Assembly;
+                var t = asm.GetType(fullName);
+                if (t != null) return t;
+                foreach (var candidate in asm.GetTypes())
+                    if (candidate.FullName == fullName) return candidate;
+                return null;
+            }
+            catch { return null; }
+        }
+
+        /// <summary>GetService&lt;T&gt;() where T is resolved by full type name in the Siemens assembly.</summary>
+        public static object TryGetService(object obj, string serviceTypeFullName)
+        {
+            try
+            {
+                var serviceType = FindSiemensType(obj, serviceTypeFullName);
+                if (serviceType == null) return null;
+                foreach (var m in obj.GetType().GetMethods(BindingFlags.Public | BindingFlags.Instance))
+                {
+                    if (m.Name != "GetService" || !m.IsGenericMethodDefinition) continue;
+                    if (m.GetParameters().Length != 0 || m.GetGenericArguments().Length != 1) continue;
+                    var closed = m.MakeGenericMethod(serviceType);
+                    return closed.Invoke(obj, null);
+                }
+                return null;
+            }
+            catch { return null; }
+        }
+    }
+
+    internal sealed partial class WorkerHost
+    {
+        internal static readonly string[] AllowlistedMethodMembers =
+        {
+            "CreateWithItem", "PlugNew", "Delete", "Create", "CreateIoSystem",
+            "ConnectToIoSystem", "ConnectToSubnet", "CreateFromFile",
+            "GenerateBlocksFromSource", "Export", "Import", "Instantiate",
+            "CreateInstance"
+        };
+
+        internal static readonly string[] AllowlistedAttributeMembers =
+        {
+            "Name", "Comment", "Author", "Family", "Address", "SubnetMask", "RouterAddress"
+        };
+
+        internal static readonly string[] CuratedActions =
+        {
+            "create_device", "plug_module", "delete_item", "create_subnet",
+            "connect_node", "create_io_system", "connect_io",
+            "create_technology_object", "delete_technology_object",
+            "instantiate_library", "import", "export"
+        };
+
+        private static readonly string[] DynamicAttributeCandidates =
+        {
+            "TypeIdentifier", "ArticleNumber", "FirmwareVersion", "Address",
+            "SubnetMask", "RouterAddress", "PositionNumber", "SlotNumber",
+            "IsSafetyRelated", "SafetyRelated", "IsFailSafe"
+        };
+
+        private sealed class PlanRecord
+        {
+            public string PlanId;
+            public string PlanHash;
+            public string SessionId;
+            public string Kind;          // attribute_set | method_call | curated
+            public string Domain;
+            public string Action;        // curated only
+            public string Member;
+            public JArray TargetPath;
+            public JArray EffectiveTargetPath;
+            public string ServiceTypeName;
+            public object TargetObjectRef; // only when no stable path exists (searched TO group etc.)
+            public JToken Value;
+            public JArray Arguments;
+            public JObject Params;
+            public string Risk;
+            public bool RequiresConfirmation;
+            public DateTime CreatedUtc;
+            public DateTime ExpiresUtc;
+            public string State;         // planned | applied | failed | rolledBack | expired
+            public JObject Preview;
+            public JObject Snapshot;
+            public string Fingerprint;
+            public bool RollbackSupported;
+            public string RollbackKind;  // attribute | createdObject | exportFile | none
+            public JToken OldValue;
+            public object CreatedObjectRef;
+            public string ExportFilePath;
+            public bool ExportExistedBefore;
+            public string ExportBackupPath;
+            public JObject Result;
+            public JObject ErrorData;
+            public string OperationId;
+            public DateTime? AppliedUtc;
+            public DateTime? RolledBackUtc;
+            public List<string> Warnings = new List<string>();
+        }
+
+        private readonly Dictionary<string, PlanRecord> _plans =
+            new Dictionary<string, PlanRecord>(StringComparer.OrdinalIgnoreCase);
+        private readonly Queue<string> _planOrder = new Queue<string>();
+
+        // ---------------------------------------------------------------- object paths
+
+        private sealed class Segment
+        {
+            public string Raw;
+            public string Name;
+            public string Key;      // collection key by name, or null
+            public int? Index;      // collection index via [#n], or null
+        }
+
+        private static readonly Regex SegmentRegex = new Regex(
+            @"^([A-Za-z_][A-Za-z0-9_]*)(?:\[([^\[\]]+)\])?$",
+            RegexOptions.Compiled, TimeSpan.FromSeconds(1));
+
+        private static List<Segment> ValidatePath(JToken token, bool required)
+        {
+            var segments = new List<Segment>();
+            if (token == null || token.Type == JTokenType.Null)
+            {
+                if (required) throw WorkerException.Validation("path/targetPath is required (array of segments)");
+                segments.Add(new Segment { Raw = "Project", Name = "Project" });
+                return segments;
+            }
+            var arr = token as JArray;
+            if (arr == null)
+                throw WorkerException.Validation("path/targetPath must be an array of segment strings");
+            if (arr.Count == 0)
+                throw WorkerException.Validation("path/targetPath must not be empty");
+            if (arr.Count > 12)
+                throw WorkerException.Validation("path/targetPath exceeds 12 segments");
+            foreach (var item in arr)
+            {
+                if (item.Type != JTokenType.String)
+                    throw WorkerException.Validation("path segments must be strings");
+                string raw = ((string)item).Trim();
+                if (raw.Length == 0 || raw.Length > 200)
+                    throw WorkerException.Validation("path segment is empty or exceeds 200 characters: '" + raw + "'");
+                if (raw == ".." || raw.Contains("..") && raw.IndexOf('[') < 0)
+                    throw WorkerException.Validation("path segment must not contain '..': " + raw);
+                var m = SegmentRegex.Match(raw);
+                if (!m.Success)
+                    throw WorkerException.Validation(
+                        "invalid path segment '" + raw + "' (expected Name, Collection[Name] or Collection[#0])");
+                var seg = new Segment { Raw = raw, Name = m.Groups[1].Value };
+                if (m.Groups[2].Success)
+                {
+                    string key = m.Groups[2].Value.Trim();
+                    if (key.Length == 0)
+                        throw WorkerException.Validation("empty collection key in segment: " + raw);
+                    if (key.StartsWith("#"))
+                    {
+                        int idx;
+                        if (!int.TryParse(key.Substring(1), out idx) || idx < 0 || idx > 100000)
+                            throw WorkerException.Validation("invalid collection index in segment: " + raw);
+                        seg.Index = idx;
+                    }
+                    else
+                    {
+                        if (key == ".." || key == ".")
+                            throw WorkerException.Validation("path segment key must not be '.' or '..': " + raw);
+                        if (Guard.IsCredentialLikeMember(key))
+                            throw WorkerException.Validation("path segment key looks credential-like: " + raw);
+                        seg.Key = key;
+                    }
+                }
+                if (Reflect.IsDeniedMember(seg.Name) && segments.Count > 0)
+                    throw WorkerException.PolicyDenied("path member is denied (internal/credential/parent): " + seg.Name);
+                if (Guard.IsOnlineLikeMember(seg.Name))
+                    throw WorkerException.PolicyDenied("path member is online/download/force-like and denied: " + seg.Name);
+                segments.Add(seg);
+            }
+            if (segments[0].Name != "Project" && segments[0].Name != "TiaPortal")
+                throw WorkerException.Validation("object path must start with 'Project' (or 'TiaPortal' for read-only browse)");
+            if (segments[0].Key != null || segments[0].Index.HasValue)
+                throw WorkerException.Validation("root path segment must not have a collection key");
+            return segments;
+        }
+
+        private static JArray PathJson(List<Segment> segments)
+        {
+            return new JArray(segments.Select(s => (object)s.Raw).ToArray());
+        }
+
+        private object ResolvePath(Session s, List<Segment> segments)
+        {
+            object current;
+            if (segments[0].Name == "Project")
+            {
+                current = s.Project;
+            }
+            else
+            {
+                if (_tia == null)
+                    throw WorkerException.Unsupported(
+                        "TiaPortal root is only browsable after a project operation started TIA; use Project paths");
+                current = _tia;
+            }
+            var walked = new List<string> { segments[0].Raw };
+            for (int i = 1; i < segments.Count; i++)
+            {
+                var seg = segments[i];
+
+                // Virtual segments: PLC software hangs off a SoftwareContainer
+                // service, not a Project property, so property traversal alone
+                // cannot reach it. PlcSoftware[Name], Blocks[Name],
+                // TagTables[Name] and Types[Name] bridge that gap explicitly.
+                var virtualValue = TryResolveVirtualSegment(s, current, seg, walked);
+                if (virtualValue != null)
+                {
+                    walked.Add(seg.Raw);
+                    current = virtualValue;
+                    continue;
+                }
+
+                var prop = Reflect.FindProperty(current, seg.Name);
+                if (prop == null || !prop.CanRead)
+                    throw WorkerException.NotFound(
+                        "member '" + seg.Name + "' not found on " + Reflect.TypeNameOf(current) +
+                        " at " + string.Join("/", walked));
+                object value;
+                try { value = prop.GetValue(current, null); }
+                catch (Exception ex)
+                {
+                    throw new WorkerException("INTERNAL_ERROR",
+                        "reading member '" + seg.Name + "' failed: " + ex.Message, false, false, null);
+                }
+                if (value == null)
+                    throw WorkerException.NotFound(
+                        "member '" + seg.Name + "' is null at " + string.Join("/", walked));
+                walked.Add(seg.Raw);
+                if (seg.Key != null || seg.Index.HasValue)
+                {
+                    if (!Reflect.IsEnumerable(value))
+                        throw WorkerException.Validation(
+                            "segment '" + seg.Raw + "' indexes a non-collection member of type " +
+                            Reflect.TypeNameOf(value));
+                    value = SelectFromCollection(value, seg, walked);
+                }
+                current = value;
+            }
+            return current;
+        }
+
+        private object TryResolveVirtualSegment(Session s, object current, Segment seg, List<string> walked)
+        {
+            if (current is Project && seg.Name == "PlcSoftware")
+            {
+                var plcs = GetPlcs(s);
+                if (seg.Key == null && !seg.Index.HasValue)
+                    return plcs.Cast<object>().ToList();
+                return SelectFromCollection(plcs.Cast<object>().ToList(), seg, walked);
+            }
+            var plc = current as PlcSoftware;
+            if (plc != null && (seg.Name == "Blocks" || seg.Name == "TagTables" || seg.Name == "Types"))
+            {
+                List<object> items;
+                if (seg.Name == "Blocks")
+                {
+                    var blocks = new List<object>();
+                    CollectBlockObjects(plc.BlockGroup, blocks);
+                    items = blocks;
+                }
+                else if (seg.Name == "TagTables")
+                {
+                    items = AllTagTables(plc.TagTableGroup, "")
+                        .Select(kv => (object)kv.Value).ToList();
+                }
+                else
+                {
+                    var types = new List<object>();
+                    CollectTypeObjects(plc.TypeGroup, types);
+                    items = types;
+                }
+                if (seg.Key == null && !seg.Index.HasValue) return items;
+                return SelectFromCollection(items, seg, walked);
+            }
+            return null;
+        }
+
+        private static void CollectBlockObjects(Siemens.Engineering.SW.Blocks.PlcBlockGroup group, List<object> acc)
+        {
+            foreach (var b in group.Blocks) acc.Add(b);
+            foreach (var g in group.Groups) CollectBlockObjects(g, acc);
+        }
+
+        private static void CollectTypeObjects(Siemens.Engineering.SW.Types.PlcTypeGroup group, List<object> acc)
+        {
+            foreach (var t in group.Types) acc.Add(t);
+            foreach (var g in group.Groups) CollectTypeObjects(g, acc);
+        }
+
+        private static object SelectFromCollection(object collection, Segment seg, List<string> walked)
+        {
+            var items = Reflect.Enumerate(collection, 100001);
+            if (seg.Index.HasValue)
+            {
+                if (seg.Index.Value >= items.Count)
+                    throw WorkerException.NotFound(
+                        "index " + seg.Index.Value + " out of range (" + items.Count + " items) at " +
+                        string.Join("/", walked));
+                return items[seg.Index.Value];
+            }
+            var exact = items.Where(x => string.Equals(Reflect.NameOf(x), seg.Key, StringComparison.Ordinal)).ToList();
+            var hits = exact.Count > 0
+                ? exact
+                : items.Where(x => string.Equals(Reflect.NameOf(x), seg.Key, StringComparison.OrdinalIgnoreCase)).ToList();
+            if (hits.Count == 0)
+            {
+                var sample = items.Take(20).Select(x => Reflect.NameOf(x) ?? Reflect.TypeNameOf(x)).ToList();
+                throw WorkerException.NotFound(
+                    "no item named '" + seg.Key + "' at " + string.Join("/", walked) +
+                    "; sample: " + string.Join(", ", sample));
+            }
+            if (hits.Count > 1)
+                throw WorkerException.Ambiguous(
+                    hits.Count + " items named '" + seg.Key + "' at " + string.Join("/", walked) +
+                    "; use Collection[#index] to disambiguate",
+                    new JObject { ["key"] = seg.Key, ["matches"] = hits.Count });
+            return hits[0];
+        }
+
+        private static string RiskForObject(object obj, string name)
+        {
+            return IsSafetyObject(obj, name, null, null) ? "R4" : "R0";
+        }
+
+        // ---------------------------------------------------------------- browse / get
+
+        private JObject ObjectBrowse(JObject p)
+        {
+            var s = GetSession(p);
+            var segments = ValidatePath(p["path"], false);
+            var target = ResolvePath(s, segments);
+            var children = new List<JObject>();
+
+            if (Reflect.IsEnumerable(target) && !(target is string))
+            {
+                // Browsing a collection: children are its items.
+                string collectionName = segments[segments.Count - 1].Name;
+                var parentPath = segments.Take(segments.Count - 1).Select(x => x.Raw).ToList();
+                var items = Reflect.Enumerate(target, 5000);
+                for (int i = 0; i < items.Count; i++)
+                {
+                    var item = items[i];
+                    string name = Reflect.NameOf(item);
+                    string seg = name != null
+                        ? collectionName + "[" + name + "]"
+                        : collectionName + "[#" + i + "]";
+                    var childPath = new JArray(parentPath.Cast<object>().ToArray());
+                    childPath.Add(seg);
+                    children.Add(new JObject
+                    {
+                        ["segment"] = seg,
+                        ["name"] = name,
+                        ["type"] = Reflect.TypeNameOf(item),
+                        ["kind"] = "object",
+                        ["path"] = childPath,
+                        ["risk"] = RiskForObject(item, name),
+                        ["readable"] = true,
+                        ["writable"] = false,
+                        ["attributes"] = Reflect.ScalarAttributes(item, 10)
+                    });
+                }
+            }
+            else
+            {
+                foreach (var prop in target.GetType().GetProperties(BindingFlags.Public | BindingFlags.Instance)
+                             .OrderBy(x => x.Name))
+                {
+                    if (prop.GetIndexParameters().Length > 0 || !prop.CanRead) continue;
+                    if (Reflect.IsDeniedMember(prop.Name) || Guard.IsOnlineLikeMember(prop.Name)) continue;
+                    object value = null;
+                    string readError = null;
+                    try { value = prop.GetValue(target, null); }
+                    catch (Exception ex) { readError = ex.Message; }
+                    string kind;
+                    if (Reflect.IsScalarType(prop.PropertyType)) kind = "attribute";
+                    else if (value != null && Reflect.IsEnumerable(value)) kind = "collection";
+                    else if (typeof(IEnumerable).IsAssignableFrom(prop.PropertyType)) kind = "collection";
+                    else kind = "object";
+                    var childPath = PathJson(segments);
+                    childPath.Add(prop.Name);
+                    var child = new JObject
+                    {
+                        ["segment"] = prop.Name,
+                        ["name"] = prop.Name,
+                        ["type"] = prop.PropertyType.FullName,
+                        ["kind"] = kind,
+                        ["path"] = childPath,
+                        ["risk"] = RiskForObject(target, Reflect.NameOf(target)),
+                        ["readable"] = readError == null,
+                        ["writable"] = prop.CanWrite && Array.IndexOf(AllowlistedAttributeMembers, prop.Name) >= 0
+                    };
+                    if (kind == "collection" && value != null)
+                        child["count"] = Reflect.CollectionCount(value);
+                    if (kind == "attribute" && readError == null)
+                        child["value"] = Reflect.SerializeValue(value, 0);
+                    if (readError != null) child["readError"] = Guard.Truncate(readError, 300);
+                    children.Add(child);
+                }
+                // Virtual PLC segments (see TryResolveVirtualSegment).
+                if (target is Project)
+                {
+                    var childPath = PathJson(segments);
+                    childPath.Add("PlcSoftware");
+                    children.Add(new JObject
+                    {
+                        ["segment"] = "PlcSoftware",
+                        ["name"] = "PlcSoftware",
+                        ["type"] = "Siemens.Engineering.SW.PlcSoftware (virtual collection)",
+                        ["kind"] = "collection",
+                        ["path"] = childPath,
+                        ["risk"] = "R0",
+                        ["readable"] = true,
+                        ["writable"] = false,
+                        ["count"] = GetPlcs(s).Count,
+                        ["note"] = "virtual segment bridging the SoftwareContainer service; use PlcSoftware[Name]"
+                    });
+                }
+                if (target is PlcSoftware)
+                {
+                    foreach (var virtualName in new[] { "Blocks", "TagTables", "Types" })
+                    {
+                        var childPath = PathJson(segments);
+                        childPath.Add(virtualName);
+                        children.Add(new JObject
+                        {
+                            ["segment"] = virtualName,
+                            ["name"] = virtualName,
+                            ["type"] = "virtual collection",
+                            ["kind"] = "collection",
+                            ["path"] = childPath,
+                            ["risk"] = "R0",
+                            ["readable"] = true,
+                            ["writable"] = false,
+                            ["note"] = "virtual segment; use " + virtualName + "[Name]"
+                        });
+                    }
+                }
+                // Allowlisted methods are advertised but are not path segments.
+                foreach (var member in AllowlistedMethodMembers)
+                {
+                    var methods = Reflect.FindMethods(target, member)
+                        .Where(m => Reflect.IsSiemensType(m.DeclaringType)).ToList();
+                    if (methods.Count == 0) continue;
+                    children.Add(new JObject
+                    {
+                        ["segment"] = member,
+                        ["name"] = member,
+                        ["member"] = member,
+                        ["type"] = methods[0].DeclaringType.FullName,
+                        ["kind"] = "method",
+                        ["path"] = PathJson(segments),
+                        ["risk"] = member == "Delete" || member == "Import" ? "R2" : "R1",
+                        ["readable"] = false,
+                        ["writable"] = true,
+                        ["overloads"] = methods.Count,
+                        ["note"] = "invoke via operation_plan kind=method_call or a curated action; methods are not path segments"
+                    });
+                }
+            }
+
+            var result = new JObject
+            {
+                ["sessionId"] = s.Id,
+                ["path"] = PathJson(segments),
+                ["name"] = Reflect.NameOf(target),
+                ["type"] = Reflect.TypeNameOf(target)
+            };
+            var page = Guard.Page(children, p, result, 200, 2000);
+            result["children"] = page;
+            result["items"] = page.DeepClone();
+            return result;
+        }
+
+        private JObject ObjectGet(JObject p)
+        {
+            var s = GetSession(p);
+            var segments = ValidatePath(p["path"], false);
+            var target = ResolvePath(s, segments);
+            string name = Reflect.NameOf(target);
+            bool safety = IsSafetyObject(target, name, null, null);
+
+            var result = new JObject
+            {
+                ["sessionId"] = s.Id,
+                ["path"] = PathJson(segments),
+                ["name"] = name,
+                ["type"] = Reflect.TypeNameOf(target),
+                ["domain"] = safety ? "safety" : "plc",
+                ["risk"] = safety ? "R4" : "R0",
+                ["safety"] = safety,
+                ["attributes"] = Reflect.ScalarAttributes(target, 40)
+            };
+
+            var dynamicAttrs = new JObject();
+            foreach (var candidate in DynamicAttributeCandidates)
+            {
+                var v = Reflect.TryGetDynamicAttribute(target, candidate);
+                if (v != null) dynamicAttrs[candidate] = Reflect.SerializeValue(v, 0);
+            }
+            result["dynamicAttributes"] = dynamicAttrs;
+
+            var collections = new JArray();
+            var childObjects = new JArray();
+            if (Reflect.IsEnumerable(target))
+            {
+                result["count"] = Reflect.CollectionCount(target);
+                var items = new List<JObject>();
+                foreach (var item in Reflect.Enumerate(target, 5000))
+                {
+                    items.Add(new JObject
+                    {
+                        ["name"] = Reflect.NameOf(item),
+                        ["type"] = Reflect.TypeNameOf(item),
+                        ["risk"] = RiskForObject(item, Reflect.NameOf(item)),
+                        ["attributes"] = Reflect.ScalarAttributes(item, 10)
+                    });
+                }
+                var page = Guard.Page(items, p, result, 200, 2000);
+                result["items"] = page;
+            }
+            else
+            {
+                foreach (var prop in target.GetType().GetProperties(BindingFlags.Public | BindingFlags.Instance)
+                             .OrderBy(x => x.Name))
+                {
+                    if (prop.GetIndexParameters().Length > 0 || !prop.CanRead) continue;
+                    if (Reflect.IsDeniedMember(prop.Name) || Guard.IsOnlineLikeMember(prop.Name)) continue;
+                    if (Reflect.IsScalarType(prop.PropertyType)) continue;
+                    object value = null;
+                    try { value = prop.GetValue(target, null); } catch { continue; }
+                    if (value == null) continue;
+                    if (Reflect.IsEnumerable(value))
+                    {
+                        collections.Add(new JObject
+                        {
+                            ["name"] = prop.Name,
+                            ["type"] = prop.PropertyType.FullName,
+                            ["count"] = Reflect.CollectionCount(value)
+                        });
+                    }
+                    else if (childObjects.Count < 100)
+                    {
+                        childObjects.Add(new JObject
+                        {
+                            ["name"] = prop.Name,
+                            ["objectName"] = Reflect.NameOf(value),
+                            ["type"] = prop.PropertyType.FullName
+                        });
+                    }
+                }
+                result["collections"] = collections;
+                result["childObjects"] = childObjects;
+            }
+            return result;
+        }
+
+        private JObject AttributeGet(JObject p)
+        {
+            var s = GetSession(p);
+            var segments = ValidatePath(p["path"], true);
+            string attribute = Guard.ValidateName(Guard.GetString(p, "attribute", true), "attribute name", 128);
+            if (Reflect.IsDeniedMember(attribute) || Guard.IsOnlineLikeMember(attribute))
+                throw WorkerException.PolicyDenied("attribute is denied (internal/credential/online): " + attribute);
+            var target = ResolvePath(s, segments);
+
+            var prop = Reflect.FindProperty(target, attribute);
+            if (prop != null && prop.CanRead)
+            {
+                object value = prop.GetValue(target, null);
+                return new JObject
+                {
+                    ["sessionId"] = s.Id,
+                    ["path"] = PathJson(segments),
+                    ["attribute"] = attribute,
+                    ["source"] = "property",
+                    ["valueType"] = prop.PropertyType.FullName,
+                    ["value"] = Reflect.SerializeValue(value, 0),
+                    ["writable"] = prop.CanWrite && Array.IndexOf(AllowlistedAttributeMembers, attribute) >= 0,
+                    ["risk"] = RiskForObject(target, Reflect.NameOf(target))
+                };
+            }
+            var dynamicValue = Reflect.TryGetDynamicAttribute(target, attribute);
+            if (dynamicValue != null)
+            {
+                return new JObject
+                {
+                    ["sessionId"] = s.Id,
+                    ["path"] = PathJson(segments),
+                    ["attribute"] = attribute,
+                    ["source"] = "dynamic",
+                    ["valueType"] = dynamicValue.GetType().FullName,
+                    ["value"] = Reflect.SerializeValue(dynamicValue, 0),
+                    ["writable"] = Array.IndexOf(AllowlistedAttributeMembers, attribute) >= 0 &&
+                                   Reflect.HasDynamicAttributeAccessor(target),
+                    ["risk"] = RiskForObject(target, Reflect.NameOf(target)),
+                    ["note"] = "hardware dynamic attributes are read-only in this worker except network Address/SubnetMask/RouterAddress via plan/apply"
+                };
+            }
+            throw WorkerException.NotFound(
+                "attribute '" + attribute + "' not found as property or dynamic attribute on " +
+                Reflect.TypeNameOf(target));
+        }
+
+        // ---------------------------------------------------------------- plan / apply / rollback
+
+        private static readonly string[] KnownDomains =
+        {
+            "hardware", "network", "technology", "drive", "hmi", "library", "import_export", "plc"
+        };
+
+        private static void CheckMemberAllowed(string member, string what)
+        {
+            if (string.IsNullOrWhiteSpace(member))
+                throw WorkerException.Validation(what + " member is required");
+            member = member.Trim();
+            if (Reflect.IsDeniedMember(member))
+                throw WorkerException.PolicyDenied(what + " member is denied (internal/credential): " + member);
+            if (Guard.IsSafetyLikeName(member) || member.IndexOf("Safety", StringComparison.OrdinalIgnoreCase) >= 0)
+                throw WorkerException.SafetyDenied(what + " member is safety-related: " + member);
+            if (Guard.IsOnlineLikeMember(member))
+                throw new WorkerException("POLICY_DENIED",
+                    what + " member is online/download/force-like (" + member +
+                    "); R3 execution is not implemented this round and safety download is hard-denied",
+                    false, false, new JObject { ["risk"] = "R3" });
+        }
+
+        private static void CheckTargetNotSafety(object target, List<Segment> segments, string operation)
+        {
+            string name = Reflect.NameOf(target);
+            if (IsSafetyObject(target, name, null, null))
+                throw WorkerException.SafetyDenied(operation + " targets a safety-related object: " +
+                    (name ?? Reflect.TypeNameOf(target)));
+            foreach (var seg in segments)
+            {
+                if (Guard.IsSafetyLikeName(seg.Name) || Guard.IsSafetyLikeName(seg.Key))
+                    throw WorkerException.SafetyDenied(operation + " path contains a safety-like segment: " + seg.Raw);
+            }
+        }
+
+        private string FingerprintOf(object target, JToken oldValue)
+        {
+            var fp = new JObject
+            {
+                ["type"] = Reflect.TypeNameOf(target),
+                ["name"] = Reflect.NameOf(target),
+                ["count"] = Reflect.CollectionCount(target),
+                ["oldValue"] = oldValue == null ? null : oldValue.DeepClone()
+            };
+            return Guard.Sha256Hex(fp.ToString(Newtonsoft.Json.Formatting.None));
+        }
+
+        private JObject SnapshotOf(object target, List<Segment> segments, JToken oldValue)
+        {
+            return new JObject
+            {
+                ["targetPath"] = PathJson(segments),
+                ["targetName"] = Reflect.NameOf(target),
+                ["targetType"] = Reflect.TypeNameOf(target),
+                ["collectionCount"] = Reflect.CollectionCount(target),
+                ["oldValue"] = oldValue == null ? null : oldValue.DeepClone(),
+                ["attributes"] = Reflect.ScalarAttributes(target, 20)
+            };
+        }
+
+        private JObject OperationPlan(JObject p)
+        {
+            var s = GetSession(p);
+            string kind = Guard.GetString(p, "kind", true);
+            if (kind != "attribute_set" && kind != "method_call" && kind != "curated")
+                throw WorkerException.Validation("kind must be attribute_set, method_call or curated");
+            string domain = Guard.GetString(p, "domain", false);
+            if (!string.IsNullOrWhiteSpace(domain))
+            {
+                domain = domain.Trim().ToLowerInvariant();
+                if (domain == "safety")
+                    throw WorkerException.SafetyDenied("safety domain writes are hard-denied (R4)");
+                if (domain == "online" || domain == "download" || domain == "force")
+                    throw new WorkerException("POLICY_DENIED",
+                        domain + " execution is not implemented this round (R3)", false, false,
+                        new JObject { ["risk"] = "R3" });
+                if (Array.IndexOf(KnownDomains, domain) < 0)
+                    throw WorkerException.Validation("unknown domain: " + domain);
+            }
+
+            var meta = p["_meta"] as JObject;
+            var plan = new PlanRecord
+            {
+                OperationId = meta == null ? null : Guard.GetString(meta, "operationId", false),
+                PlanId = Guard.New128BitId(),
+                SessionId = s.Id,
+                Kind = kind,
+                Domain = domain,
+                CreatedUtc = DateTime.UtcNow,
+                State = "planned"
+            };
+            plan.ExpiresUtc = plan.CreatedUtc.AddSeconds(_policy.PlanTtlSeconds);
+
+            if (kind == "attribute_set") PlanAttributeSet(s, p, plan);
+            else if (kind == "method_call") PlanMethodCall(s, p, plan);
+            else PlanCurated(s, p, plan);
+
+            if (_policy.ReadOnly)
+                plan.Warnings.Add("read-only mode is on: operation_apply will be denied until TIA_MCP_READ_ONLY is cleared");
+
+            plan.PlanHash = ComputePlanHash(plan);
+            RememberPlan(plan);
+            return PlanJson(plan);
+        }
+
+        private string ComputePlanHash(PlanRecord plan)
+        {
+            var core = new JObject
+            {
+                ["planId"] = plan.PlanId,
+                ["sessionId"] = plan.SessionId,
+                ["kind"] = plan.Kind,
+                ["domain"] = plan.Domain,
+                ["action"] = plan.Action,
+                ["member"] = plan.Member,
+                ["targetPath"] = plan.TargetPath == null ? null : plan.TargetPath.DeepClone(),
+                ["effectiveTargetPath"] = plan.EffectiveTargetPath == null ? null : plan.EffectiveTargetPath.DeepClone(),
+                ["serviceTypeName"] = plan.ServiceTypeName,
+                ["value"] = plan.Value == null ? null : plan.Value.DeepClone(),
+                ["arguments"] = plan.Arguments == null ? null : plan.Arguments.DeepClone(),
+                ["params"] = plan.Params == null ? null : plan.Params.DeepClone(),
+                ["risk"] = plan.Risk,
+                ["fingerprint"] = plan.Fingerprint,
+                ["expiresAt"] = Guard.IsoUtc(plan.ExpiresUtc)
+            };
+            return Guard.Sha256Hex(core.ToString(Newtonsoft.Json.Formatting.None));
+        }
+
+        private void RememberPlan(PlanRecord plan)
+        {
+            _plans[plan.PlanId] = plan;
+            _planOrder.Enqueue(plan.PlanId);
+            while (_planOrder.Count > 64)
+            {
+                var old = _planOrder.Dequeue();
+                if (old != plan.PlanId) _plans.Remove(old);
+            }
+        }
+
+        private JObject PlanJson(PlanRecord plan)
+        {
+            return new JObject
+            {
+                ["ok"] = true,
+                ["planId"] = plan.PlanId,
+                ["planHash"] = plan.PlanHash,
+                ["sessionId"] = plan.SessionId,
+                ["kind"] = plan.Kind,
+                ["domain"] = plan.Domain,
+                ["action"] = plan.Action,
+                ["member"] = plan.Member,
+                ["targetPath"] = plan.TargetPath == null ? null : plan.TargetPath.DeepClone(),
+                ["risk"] = plan.Risk,
+                ["requiresConfirmation"] = plan.RequiresConfirmation,
+                ["expiresAt"] = Guard.IsoUtc(plan.ExpiresUtc),
+                ["state"] = plan.State,
+                ["status"] = plan.State,
+                ["operationId"] = plan.OperationId,
+                ["createdAt"] = Guard.IsoUtc(plan.CreatedUtc),
+                ["appliedAt"] = plan.AppliedUtc.HasValue ? Guard.IsoUtc(plan.AppliedUtc.Value) : null,
+                ["rolledBackAt"] = plan.RolledBackUtc.HasValue ? Guard.IsoUtc(plan.RolledBackUtc.Value) : null,
+                ["preview"] = plan.Preview == null ? null : plan.Preview.DeepClone(),
+                ["snapshot"] = plan.Snapshot == null ? null : plan.Snapshot.DeepClone(),
+                ["rollbackSupported"] = plan.RollbackSupported,
+                ["rollbackKind"] = plan.RollbackKind,
+                ["warnings"] = new JArray(plan.Warnings.Cast<object>().ToArray())
+            };
+        }
+
+        private void PlanAttributeSet(Session s, JObject p, PlanRecord plan)
+        {
+            var segments = ValidatePath(p["targetPath"], true);
+            string member = Guard.ValidateName(Guard.GetString(p, "member", true), "member", 128);
+            CheckMemberAllowed(member, "attribute_set");
+            if (Array.IndexOf(AllowlistedAttributeMembers, member) < 0)
+                throw WorkerException.Unsupported(
+                    "attribute '" + member + "' is not in the write allowlist (" +
+                    string.Join(", ", AllowlistedAttributeMembers) + "); generic writes are allowlist-only",
+                    new JObject { ["allowlist"] = new JArray(AllowlistedAttributeMembers.Cast<object>().ToArray()) });
+            if (p["value"] == null)
+                throw WorkerException.Validation("value is required for attribute_set");
+            plan.Member = member;
+            plan.TargetPath = PathJson(segments);
+            plan.EffectiveTargetPath = PathJson(segments);
+            plan.Value = p["value"].DeepClone();
+
+            var target = ResolvePath(s, segments);
+            CheckTargetNotSafety(target, segments, "attribute_set");
+
+            var prop = Reflect.FindProperty(target, member);
+            JToken oldValue;
+            if (prop != null && prop.CanRead)
+            {
+                if (!prop.CanWrite)
+                    throw WorkerException.Unsupported("attribute '" + member + "' is read-only on " + Reflect.TypeNameOf(target));
+                if (!Reflect.IsScalarType(prop.PropertyType))
+                    throw WorkerException.Unsupported("attribute '" + member + "' is not a scalar property; generic set supports scalars only");
+                oldValue = Reflect.SerializeValue(prop.GetValue(target, null), 0);
+                // Dry-run conversion so apply cannot fail on type grounds.
+                ConvertValue(s, plan.Value, prop.PropertyType, member);
+            }
+            else if (member == "Address" || member == "SubnetMask" || member == "RouterAddress")
+            {
+                // Network IP assignment via dynamic attributes. Hardware dynamic
+                // attributes in general stay read-only.
+                string typeName = Reflect.TypeNameOf(target) ?? "";
+                if (typeName.IndexOf("Node", StringComparison.OrdinalIgnoreCase) < 0 &&
+                    typeName.IndexOf("NetworkInterface", StringComparison.OrdinalIgnoreCase) < 0)
+                    throw WorkerException.Unsupported(
+                        "dynamic attribute '" + member + "' may only be set on network Node/NetworkInterface objects, not " + typeName);
+                if (!Reflect.HasDynamicAttributeAccessor(target))
+                    throw WorkerException.Unsupported(
+                        "target does not expose GetAttribute/SetAttribute; IP assignment is a structured gap on this object",
+                        new JObject { ["gap"] = "dynamic-attribute-accessor-missing", ["targetType"] = typeName });
+                var current = Reflect.TryGetDynamicAttribute(target, member);
+                oldValue = Reflect.SerializeValue(current, 0);
+                if (plan.Value.Type != JTokenType.String)
+                    throw WorkerException.Validation(member + " value must be a string");
+                ValidateIpValue(member, (string)plan.Value);
+            }
+            else
+            {
+                throw WorkerException.Unsupported(
+                    "attribute '" + member + "' is not a writable scalar property on " + Reflect.TypeNameOf(target) +
+                    " (hardware dynamic attributes are read-only in this worker)");
+            }
+
+            if (member == "Name")
+            {
+                // After a rename the name-addressed path no longer resolves;
+                // hold an in-memory reference so apply/rollback still work.
+                plan.TargetObjectRef = target;
+                plan.Warnings.Add("rename plan holds an in-memory target reference; apply/rollback must happen in this worker session");
+            }
+            plan.OldValue = oldValue;
+            plan.Risk = member == "Name" || member == "Address" || member == "SubnetMask" || member == "RouterAddress"
+                ? "R2" : "R1";
+            plan.RequiresConfirmation = plan.Risk == "R2";
+            plan.Snapshot = SnapshotOf(target, segments, oldValue);
+            plan.Fingerprint = FingerprintOf(target, oldValue);
+            plan.RollbackSupported = true;
+            plan.RollbackKind = "attribute";
+            plan.Preview = new JObject
+            {
+                ["summary"] = "set " + member + " on " + (Reflect.NameOf(target) ?? Reflect.TypeNameOf(target)) +
+                              " from " + oldValue + " to " + plan.Value,
+                ["oldValue"] = oldValue.DeepClone(),
+                ["newValue"] = plan.Value.DeepClone()
+            };
+        }
+
+        private static void ValidateIpValue(string member, string value)
+        {
+            System.Net.IPAddress ip;
+            if (!System.Net.IPAddress.TryParse(value, out ip))
+                throw WorkerException.Validation(member + " value is not a valid IP address: " + value);
+        }
+
+        private void PlanMethodCall(Session s, JObject p, PlanRecord plan)
+        {
+            var segments = ValidatePath(p["targetPath"], true);
+            string member = Guard.ValidateName(Guard.GetString(p, "member", true), "member", 128);
+            CheckMemberAllowed(member, "method_call");
+            if (Array.IndexOf(AllowlistedMethodMembers, member) < 0)
+                throw WorkerException.Unsupported(
+                    "method '" + member + "' is not in the write allowlist (" +
+                    string.Join(", ", AllowlistedMethodMembers) + ")",
+                    new JObject { ["allowlist"] = new JArray(AllowlistedMethodMembers.Cast<object>().ToArray()) });
+            var arguments = p["arguments"] as JArray ?? new JArray();
+            if (p["arguments"] != null && !(p["arguments"] is JArray))
+                throw WorkerException.Validation("arguments must be an array");
+            Guard.CheckInputSize(arguments.ToString(Newtonsoft.Json.Formatting.None), _policy.MaxInputBytes, "arguments input");
+            ValidateArgumentTokens(arguments);
+
+            plan.Member = member;
+            plan.TargetPath = PathJson(segments);
+            plan.EffectiveTargetPath = PathJson(segments);
+            plan.Arguments = (JArray)arguments.DeepClone();
+
+            var target = ResolvePath(s, segments);
+            CheckTargetNotSafety(target, segments, "method_call " + member);
+            var method = SelectMethod(s, target, member, arguments);
+            plan.Risk = member == "Export" || member == "CreateFromFile" ? "R1" : "R2";
+            plan.RequiresConfirmation = plan.Risk == "R2";
+            plan.Snapshot = SnapshotOf(target, segments, null);
+            plan.Fingerprint = FingerprintOf(target, null);
+            plan.RollbackKind = member == "Delete" ? "none" : "createdObject";
+            plan.RollbackSupported = member != "Delete";
+            if (member == "Delete")
+                plan.Warnings.Add("delete cannot be rolled back automatically; export/backup the object first if recovery may be needed");
+            plan.Preview = new JObject
+            {
+                ["summary"] = "call " + member + " on " + (Reflect.NameOf(target) ?? Reflect.TypeNameOf(target)) +
+                              " (" + Reflect.TypeNameOf(target) + ")",
+                ["method"] = method.DeclaringType.FullName + "." + method.Name,
+                ["arguments"] = arguments.DeepClone()
+            };
+        }
+
+        private void ValidateArgumentTokens(JArray arguments)
+        {
+            foreach (var arg in arguments)
+            {
+                var obj = arg as JObject;
+                if (obj == null) continue;
+                if (obj["$objectPath"] != null) ValidatePath(obj["$objectPath"], true);
+                if (obj["$file"] != null)
+                {
+                    if (obj["$file"].Type != JTokenType.String)
+                        throw WorkerException.Validation("$file must be a string path");
+                    _policy.CheckPathAllowed((string)obj["$file"], "file argument");
+                }
+                if (obj["$enum"] != null)
+                {
+                    string type = (string)obj["$enum"];
+                    if (type == null || !type.StartsWith("Siemens.Engineering.", StringComparison.Ordinal))
+                        throw WorkerException.Validation("$enum type must be a Siemens.Engineering enum type name");
+                    if (obj["value"] == null || obj["value"].Type != JTokenType.String)
+                        throw WorkerException.Validation("$enum requires a string 'value' member name");
+                }
+                foreach (var prop in obj.Properties())
+                {
+                    if (prop.Name.StartsWith("$") && prop.Name != "$objectPath" && prop.Name != "$file" &&
+                        prop.Name != "$enum" && prop.Name != "$enumAuto")
+                        throw WorkerException.Validation("unsupported argument directive: " + prop.Name);
+                }
+            }
+        }
+
+        /// <summary>Pick the single allowlisted overload whose parameters all convert from the JSON arguments.</summary>
+        private MethodInfo SelectMethod(Session s, object target, string member, JArray arguments)
+        {
+            var candidates = Reflect.FindMethods(target, member)
+                .Where(m => Reflect.IsSiemensType(m.DeclaringType))
+                .Where(m => m.GetParameters().Length == arguments.Count)
+                .ToList();
+            if (candidates.Count == 0)
+            {
+                var all = Reflect.FindMethods(target, member)
+                    .Where(m => Reflect.IsSiemensType(m.DeclaringType)).ToList();
+                throw WorkerException.Unsupported(
+                    "method '" + member + "' with " + arguments.Count + " argument(s) not found on " +
+                    Reflect.TypeNameOf(target) + " (structured gap; no member was invented)",
+                    new JObject
+                    {
+                        ["gap"] = "method-not-found",
+                        ["targetType"] = Reflect.TypeNameOf(target),
+                        ["availableOverloadArgCounts"] = new JArray(all.Select(m => (object)m.GetParameters().Length).ToArray())
+                    });
+            }
+            var convertible = new List<MethodInfo>();
+            string lastError = null;
+            foreach (var candidate in candidates)
+            {
+                try
+                {
+                    ConvertArguments(s, arguments, candidate);
+                    convertible.Add(candidate);
+                }
+                catch (WorkerException wex) { lastError = wex.Message; }
+            }
+            if (convertible.Count == 0)
+                throw WorkerException.Validation(
+                    "arguments do not convert to any '" + member + "' overload on " + Reflect.TypeNameOf(target) +
+                    ": " + lastError);
+            if (convertible.Count > 1)
+                throw WorkerException.Ambiguous(
+                    "multiple '" + member + "' overloads accept these arguments on " + Reflect.TypeNameOf(target),
+                    new JObject { ["overloads"] = convertible.Count });
+            return convertible[0];
+        }
+
+        private object[] ConvertArguments(Session s, JArray arguments, MethodInfo method)
+        {
+            var ps = method.GetParameters();
+            var values = new object[ps.Length];
+            for (int i = 0; i < ps.Length; i++)
+                values[i] = ConvertValue(s, arguments[i], ps[i].ParameterType, method.Name + " arg " + i);
+            return values;
+        }
+
+        private object ConvertValue(Session s, JToken token, Type targetType, string what)
+        {
+            if (token == null || token.Type == JTokenType.Null)
+            {
+                if (targetType.IsValueType && Nullable.GetUnderlyingType(targetType) == null)
+                    throw WorkerException.Validation(what + ": null is not valid for " + targetType.Name);
+                return null;
+            }
+            var obj = token as JObject;
+            if (obj != null && obj["$objectPath"] != null)
+            {
+                var segments = ValidatePath(obj["$objectPath"], true);
+                var resolved = ResolvePath(s, segments);
+                if (!targetType.IsInstanceOfType(resolved))
+                    throw WorkerException.Validation(
+                        what + ": object at " + obj["$objectPath"] + " is " + Reflect.TypeNameOf(resolved) +
+                        ", not assignable to " + targetType.FullName);
+                return resolved;
+            }
+            if (obj != null && obj["$file"] != null)
+            {
+                string path = _policy.CheckPathAllowed((string)obj["$file"], what + " file");
+                if (targetType == typeof(FileInfo)) return new FileInfo(path);
+                if (targetType == typeof(DirectoryInfo)) return new DirectoryInfo(path);
+                if (targetType == typeof(string)) return path;
+                throw WorkerException.Validation(what + ": $file cannot convert to " + targetType.Name);
+            }
+            if (obj != null && obj["$enum"] != null)
+            {
+                string typeName = (string)obj["$enum"];
+                string memberName = (string)obj["value"];
+                var enumType = Reflect.FindSiemensType(s.Project, typeName);
+                if (enumType == null || !enumType.IsEnum)
+                    throw WorkerException.Validation(what + ": enum type not found in Siemens.Engineering: " + typeName);
+                if (enumType != targetType)
+                    throw WorkerException.Validation(what + ": enum " + typeName + " does not match parameter type " + targetType.FullName);
+                return ParseEnum(enumType, memberName, what);
+            }
+            if (obj != null && obj["$enumAuto"] != null)
+            {
+                if (!targetType.IsEnum)
+                    throw WorkerException.Validation(what + ": $enumAuto used for non-enum parameter " + targetType.Name);
+                return ParseEnum(targetType, (string)obj["$enumAuto"], what);
+            }
+            if (targetType == typeof(string))
+            {
+                if (token.Type != JTokenType.String)
+                    throw WorkerException.Validation(what + " must be a string");
+                return (string)token;
+            }
+            if (targetType == typeof(bool))
+            {
+                if (token.Type != JTokenType.Boolean)
+                    throw WorkerException.Validation(what + " must be a boolean");
+                return (bool)token;
+            }
+            if (targetType.IsEnum)
+            {
+                if (token.Type != JTokenType.String)
+                    throw WorkerException.Validation(what + " must be an enum member name string");
+                return ParseEnum(targetType, (string)token, what);
+            }
+            if (targetType == typeof(FileInfo) || targetType == typeof(DirectoryInfo))
+            {
+                if (token.Type != JTokenType.String)
+                    throw WorkerException.Validation(what + " must be a path string or {\"$file\": path}");
+                string path = _policy.CheckPathAllowed((string)token, what + " path");
+                return targetType == typeof(FileInfo)
+                    ? (object)new FileInfo(path)
+                    : new DirectoryInfo(path);
+            }
+            if (targetType.IsPrimitive || targetType == typeof(decimal))
+            {
+                if (token.Type != JTokenType.Integer && token.Type != JTokenType.Float)
+                    throw WorkerException.Validation(what + " must be a number for " + targetType.Name);
+                try { return Convert.ChangeType(((JValue)token).Value, targetType); }
+                catch (Exception ex)
+                {
+                    throw WorkerException.Validation(what + " number conversion failed: " + ex.Message);
+                }
+            }
+            throw WorkerException.Unsupported(
+                what + ": cannot construct parameter of type " + targetType.FullName +
+                " from JSON (only scalars, $objectPath, $file and Siemens $enum are supported; no arbitrary type construction)");
+        }
+
+        private static object ParseEnum(Type enumType, string memberName, string what)
+        {
+            foreach (var name in Enum.GetNames(enumType))
+                if (string.Equals(name, memberName, StringComparison.OrdinalIgnoreCase))
+                    return Enum.Parse(enumType, name);
+            throw WorkerException.Validation(
+                what + ": '" + memberName + "' is not a member of " + enumType.FullName +
+                " (members: " + string.Join(", ", Enum.GetNames(enumType)) + ")");
+        }
+
+        private static JObject ObjectRef(JToken pathToken)
+        {
+            return new JObject { ["$objectPath"] = pathToken.DeepClone() };
+        }
+
+        private void PlanCurated(Session s, JObject p, PlanRecord plan)
+        {
+            string action = Guard.GetString(p, "action", true);
+            if (Array.IndexOf(CuratedActions, action) < 0)
+                throw WorkerException.Validation("unknown curated action: " + action +
+                    " (known: " + string.Join(", ", CuratedActions) + ")");
+            var prm = p["params"] as JObject ?? new JObject();
+            if (p["params"] != null && !(p["params"] is JObject))
+                throw WorkerException.Validation("params must be an object");
+            Guard.CheckInputSize(prm.ToString(Newtonsoft.Json.Formatting.None), _policy.MaxInputBytes, "params input");
+            plan.Action = action;
+            plan.Params = (JObject)prm.DeepClone();
+            if (string.IsNullOrWhiteSpace(plan.Domain))
+            {
+                plan.Domain = action == "create_device" || action == "plug_module" || action == "delete_item" ? "hardware"
+                    : action == "create_subnet" || action == "connect_node" || action == "create_io_system" || action == "connect_io" ? "network"
+                    : action == "create_technology_object" || action == "delete_technology_object" ? "technology"
+                    : action == "instantiate_library" ? "library"
+                    : action == "import" || action == "export" ? "import_export" : "plc";
+            }
+
+            Func<string, string> reqName = key =>
+                Guard.ValidateIdentifier(Guard.GetString(prm, key, true), key);
+            Func<string, string> reqString = key =>
+            {
+                var v = Guard.GetString(prm, key, true);
+                if (v.Length > 512) throw WorkerException.Validation(key + " exceeds 512 characters");
+                return v;
+            };
+
+            List<Segment> segments;
+            object target;
+            switch (action)
+            {
+                case "create_device":
+                {
+                    string typeId = reqString("typeIdentifier");
+                    string name = reqName("name");
+                    string deviceName = Guard.GetString(prm, "deviceName", false);
+                    deviceName = string.IsNullOrWhiteSpace(deviceName) ? name : Guard.ValidateIdentifier(deviceName, "deviceName");
+                    CheckCreateNameNotSafety(name, action);
+                    segments = p["targetPath"] != null
+                        ? ValidatePath(p["targetPath"], true)
+                        : ValidatePath(new JArray("Project", "Devices"), true);
+                    plan.Member = "CreateWithItem";
+                    plan.Arguments = new JArray(typeId, name, deviceName);
+                    break;
+                }
+                case "plug_module":
+                {
+                    string typeId = reqString("typeIdentifier");
+                    string name = reqName("name");
+                    long position = Guard.GetLongOrNull(prm, "positionNumber") ?? -1;
+                    if (position < 0 || position > 10000)
+                        throw WorkerException.Validation("positionNumber (0-10000) is required for plug_module");
+                    CheckCreateNameNotSafety(name, action);
+                    segments = ValidatePath(p["targetPath"], true);
+                    plan.Member = "PlugNew";
+                    plan.Arguments = new JArray(typeId, name, position);
+                    break;
+                }
+                case "delete_item":
+                case "delete_technology_object":
+                {
+                    segments = ValidatePath(p["targetPath"], true);
+                    plan.Member = "Delete";
+                    plan.Arguments = new JArray();
+                    break;
+                }
+                case "create_subnet":
+                {
+                    string name = reqName("name");
+                    CheckCreateNameNotSafety(name, action);
+                    segments = p["targetPath"] != null
+                        ? ValidatePath(p["targetPath"], true)
+                        : ValidatePath(new JArray("Project", "Subnets"), true);
+                    plan.Member = "Create";
+                    plan.Arguments = new JArray(name);
+                    break;
+                }
+                case "connect_node":
+                {
+                    if (prm["subnetPath"] == null)
+                        throw WorkerException.Validation("params.subnetPath (object path array) is required for connect_node");
+                    ValidatePath(prm["subnetPath"], true);
+                    segments = ValidatePath(p["targetPath"], true);
+                    plan.Member = "ConnectToSubnet";
+                    plan.Arguments = new JArray(ObjectRef(prm["subnetPath"]));
+                    break;
+                }
+                case "create_io_system":
+                {
+                    string name = reqName("name");
+                    segments = ValidatePath(p["targetPath"], true);
+                    plan.ServiceTypeName = "Siemens.Engineering.HW.Features.IoController";
+                    plan.Member = "CreateIoSystem";
+                    plan.Arguments = new JArray(name);
+                    break;
+                }
+                case "connect_io":
+                {
+                    if (prm["ioSystemPath"] == null)
+                        throw WorkerException.Validation("params.ioSystemPath (object path array) is required for connect_io");
+                    ValidatePath(prm["ioSystemPath"], true);
+                    segments = ValidatePath(p["targetPath"], true);
+                    plan.ServiceTypeName = "Siemens.Engineering.HW.Features.IoConnector";
+                    plan.Member = "ConnectToIoSystem";
+                    plan.Arguments = new JArray(ObjectRef(prm["ioSystemPath"]));
+                    break;
+                }
+                case "create_technology_object":
+                {
+                    string name = reqName("name");
+                    string type = reqString("type");
+                    string version = reqString("version");
+                    CheckCreateNameNotSafety(name, action);
+                    plan.Member = "Create";
+                    plan.Arguments = new JArray(name, type, version);
+                    if (p["targetPath"] != null)
+                    {
+                        segments = ValidatePath(p["targetPath"], true);
+                    }
+                    else
+                    {
+                        // Locate the TechnologicalInstanceDB composition by
+                        // reflection: a Technological* member of the PLC whose
+                        // object (or nested composition) exposes
+                        // Create(name, type, version). No member is invented;
+                        // absence is a structured gap.
+                        var plc = ResolvePlc(s, prm);
+                        var found = FindTechnologyObjectComposition(plc);
+                        if (found == null)
+                            throw WorkerException.Unsupported(
+                                "no TechnologicalInstanceDB composition with Create(name,type,version) was found on PLC " +
+                                plc.Name + " via reflection (structured gap; pass targetPath explicitly if you know it)",
+                                new JObject { ["gap"] = "technology-object-composition-not-found", ["plc"] = plc.Name });
+                        plan.TargetObjectRef = found;
+                        segments = new List<Segment>
+                        {
+                            new Segment { Raw = "Project", Name = "Project" }
+                        };
+                        plan.Warnings.Add("technology-object composition was located by reflection search on PLC " + plc.Name +
+                                          " (" + Reflect.TypeNameOf(found) + "); the plan holds an in-memory reference, so apply must happen in this worker session");
+                    }
+                    break;
+                }
+                case "instantiate_library":
+                {
+                    segments = ValidatePath(p["targetPath"], true);
+                    plan.Arguments = new JArray();
+                    if (prm["destinationPath"] != null)
+                    {
+                        ValidatePath(prm["destinationPath"], true);
+                        plan.Arguments.Add(ObjectRef(prm["destinationPath"]));
+                    }
+                    // Member is chosen after target resolution below.
+                    plan.Member = null;
+                    break;
+                }
+                case "import":
+                {
+                    string path = _policy.CheckPathAllowed(Guard.GetString(prm, "path", true), "import path");
+                    if (!File.Exists(path))
+                        throw WorkerException.NotFound("import file not found: " + path);
+                    var fi = new FileInfo(path);
+                    if (fi.Length == 0)
+                        throw WorkerException.Validation("import file is empty: " + path);
+                    if (fi.Length > _policy.MaxInputBytes)
+                        throw WorkerException.Validation(
+                            "import file is " + fi.Length + " bytes, exceeding the " + _policy.MaxInputBytes +
+                            " byte input limit (TIA_MCP_MAX_INPUT_KB)");
+                    ScanImportFileForSafety(path);
+                    segments = ValidatePath(p["targetPath"], true);
+                    plan.Member = "Import";
+                    plan.Arguments = new JArray(new JObject { ["$file"] = path });
+                    plan.Warnings.Add("import overwrite behavior depends on the target Import overload; existing objects may be replaced. Back up first if recovery matters.");
+                    break;
+                }
+                case "export":
+                {
+                    string path = _policy.CheckPathAllowed(Guard.GetString(prm, "path", true), "export path");
+                    bool overwrite = Guard.GetBool(prm, "overwrite", false);
+                    plan.ExportFilePath = path;
+                    plan.ExportExistedBefore = File.Exists(path);
+                    if (plan.ExportExistedBefore && !overwrite)
+                        throw WorkerException.Conflict(
+                            "export file already exists; pass params.overwrite=true (the old file is backed up at apply time): " + path,
+                            new JObject { ["path"] = path });
+                    string dir = Path.GetDirectoryName(path);
+                    if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+                        throw WorkerException.NotFound("export directory does not exist: " + dir);
+                    segments = ValidatePath(p["targetPath"], true);
+                    plan.Member = "Export";
+                    plan.Arguments = new JArray(new JObject { ["$file"] = path });
+                    break;
+                }
+                default:
+                    throw WorkerException.Validation("unknown curated action: " + action);
+            }
+
+            plan.TargetPath = p["targetPath"] != null
+                ? PathJson(ValidatePath(p["targetPath"], true))
+                : PathJson(segments);
+            plan.EffectiveTargetPath = PathJson(segments);
+            ValidateArgumentTokens(plan.Arguments);
+
+            target = plan.TargetObjectRef ?? ResolvePath(s, segments);
+            bool isExport = action == "export";
+            if (!isExport)
+                CheckTargetNotSafety(target, segments, "curated " + action);
+            else if (IsSafetyObject(target, Reflect.NameOf(target), null, null))
+                plan.Warnings.Add("export target is safety-related; export is read-only with respect to the project");
+
+            if (plan.ServiceTypeName != null)
+            {
+                var service = Reflect.TryGetService(target, plan.ServiceTypeName);
+                if (service == null)
+                    throw WorkerException.Unsupported(
+                        "target " + (Reflect.NameOf(target) ?? Reflect.TypeNameOf(target)) +
+                        " does not expose service " + plan.ServiceTypeName + " (structured gap)",
+                        new JObject { ["gap"] = "service-not-found", ["service"] = plan.ServiceTypeName });
+                target = service;
+            }
+
+            if (action == "instantiate_library")
+            {
+                string chosen = null;
+                foreach (var candidate in new[] { "Instantiate", "CreateInstance" })
+                {
+                    var methods = Reflect.FindMethods(target, candidate)
+                        .Where(m => Reflect.IsSiemensType(m.DeclaringType))
+                        .Where(m => m.GetParameters().Length == plan.Arguments.Count)
+                        .ToList();
+                    if (methods.Count > 0) { chosen = candidate; break; }
+                }
+                if (chosen == null)
+                    throw WorkerException.Unsupported(
+                        "library object " + Reflect.TypeNameOf(target) +
+                        " exposes no Instantiate/CreateInstance method with " + plan.Arguments.Count +
+                        " argument(s) (structured gap; library instantiation member not confirmed on this object)",
+                        new JObject { ["gap"] = "library-instantiate-not-found", ["targetType"] = Reflect.TypeNameOf(target) });
+                plan.Member = chosen;
+            }
+
+            // Import/Export overloads commonly take (FileInfo, optionsEnum).
+            // Append an $enumAuto argument when the only overloads need it.
+            if ((action == "import" || action == "export") && plan.Arguments.Count == 1)
+            {
+                var overloads = Reflect.FindMethods(target, plan.Member)
+                    .Where(m => Reflect.IsSiemensType(m.DeclaringType)).ToList();
+                bool hasOne = overloads.Any(m => m.GetParameters().Length == 1);
+                bool hasTwoEnum = overloads.Any(m => m.GetParameters().Length == 2 &&
+                                                     m.GetParameters()[1].ParameterType.IsEnum);
+                if (!hasOne && hasTwoEnum)
+                    plan.Arguments.Add(new JObject
+                    {
+                        ["$enumAuto"] = action == "export" ? "WithDefaults" : "Override"
+                    });
+            }
+
+            var method = SelectMethod(s, target, plan.Member, plan.Arguments);
+            plan.Risk = action == "export" && !plan.ExportExistedBefore ? "R1" : "R2";
+            plan.RequiresConfirmation = plan.Risk == "R2";
+            plan.Snapshot = SnapshotOf(target, segments, null);
+            plan.Fingerprint = FingerprintOf(target, null);
+            if (action == "export")
+            {
+                plan.RollbackSupported = true;
+                plan.RollbackKind = "exportFile";
+            }
+            else if (action == "delete_item" || action == "delete_technology_object" || action == "import")
+            {
+                plan.RollbackSupported = false;
+                plan.RollbackKind = "none";
+                plan.Warnings.Add(action == "import"
+                    ? "import cannot be rolled back automatically; restore from a prior export/backup or the sandbox source"
+                    : "delete cannot be rolled back automatically; export/backup the object first if recovery may be needed");
+            }
+            else
+            {
+                plan.RollbackSupported = true;
+                plan.RollbackKind = "createdObject";
+                plan.Warnings.Add("rollback deletes the created object when the apply result returns one; " +
+                                  "if the member returns nothing, rollback reports UNSUPPORTED with manual recovery steps");
+            }
+            plan.Preview = new JObject
+            {
+                ["summary"] = "curated " + action + " via " + method.DeclaringType.FullName + "." + method.Name +
+                              " on " + (Reflect.NameOf(target) ?? Reflect.TypeNameOf(target)),
+                ["action"] = action,
+                ["method"] = method.DeclaringType.FullName + "." + method.Name,
+                ["arguments"] = plan.Arguments.DeepClone(),
+                ["params"] = plan.Params.DeepClone()
+            };
+        }
+
+        private static void CheckCreateNameNotSafety(string name, string action)
+        {
+            if (Guard.IsSafetyLikeName(name))
+                throw WorkerException.SafetyDenied(action + " would create a safety-like object: " + name);
+        }
+
+        private void ScanImportFileForSafety(string path)
+        {
+            string text;
+            try { text = File.ReadAllText(path, Encoding.UTF8); }
+            catch (Exception ex)
+            {
+                throw WorkerException.Validation("import file cannot be read as UTF-8 text: " + ex.Message);
+            }
+            var marker = new Regex(@"(?i)(safety|F_(FB|FC|DB|OB|PROGRAM)|fail[_-]?safe)",
+                RegexOptions.Compiled, TimeSpan.FromSeconds(1));
+            bool hit;
+            try { hit = marker.IsMatch(text); }
+            catch (RegexMatchTimeoutException) { hit = true; }
+            if (hit)
+                throw WorkerException.SafetyDenied(
+                    "import file contains safety markers; safety import is hard-denied and must be done manually in TIA Portal");
+        }
+
+        private object FindTechnologyObjectComposition(object plc)
+        {
+            // Breadth-limited search over Technological* members, two levels.
+            var queue = new Queue<KeyValuePair<object, int>>();
+            queue.Enqueue(new KeyValuePair<object, int>(plc, 0));
+            var visited = new HashSet<object>();
+            while (queue.Count > 0)
+            {
+                var entry = queue.Dequeue();
+                var obj = entry.Key;
+                int depth = entry.Value;
+                if (obj == null || !visited.Add(obj)) continue;
+                var create = Reflect.FindMethods(obj, "Create")
+                    .Where(m => Reflect.IsSiemensType(m.DeclaringType))
+                    .Where(m => m.GetParameters().Length == 3 &&
+                                m.GetParameters().All(p => p.ParameterType == typeof(string)))
+                    .ToList();
+                string typeName = Reflect.TypeNameOf(obj) ?? "";
+                if (depth > 0 && create.Count > 0 &&
+                    typeName.IndexOf("Technolog", StringComparison.OrdinalIgnoreCase) >= 0)
+                    return obj;
+                if (depth >= 2) continue;
+                foreach (var prop in obj.GetType().GetProperties(BindingFlags.Public | BindingFlags.Instance))
+                {
+                    if (prop.GetIndexParameters().Length > 0 || !prop.CanRead) continue;
+                    if (prop.Name.IndexOf("Technolog", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                    object value = null;
+                    try { value = prop.GetValue(obj, null); } catch { continue; }
+                    if (value != null) queue.Enqueue(new KeyValuePair<object, int>(value, depth + 1));
+                }
+            }
+            return null;
+        }
+
+        private PlanRecord GetPlan(JObject p)
+        {
+            string planId = Guard.GetString(p, "planId", false);
+            PlanRecord plan = null;
+            if (!string.IsNullOrWhiteSpace(planId))
+            {
+                if (!_plans.TryGetValue(planId, out plan))
+                    throw WorkerException.NotFound("unknown planId: " + planId + " (plans are in-memory and expire)");
+            }
+            else
+            {
+                string operationId = Guard.GetString(p, "operationId", false);
+                if (string.IsNullOrWhiteSpace(operationId))
+                    throw WorkerException.Validation("planId or operationId is required");
+                foreach (var candidate in _plans.Values)
+                {
+                    if (string.Equals(candidate.OperationId, operationId, StringComparison.Ordinal))
+                    { plan = candidate; break; }
+                }
+                if (plan == null)
+                    throw WorkerException.NotFound("no plan recorded for operationId: " + operationId);
+            }
+            if (plan.State == "planned" && DateTime.UtcNow > plan.ExpiresUtc)
+                plan.State = "expired";
+            return plan;
+        }
+
+        private JObject OperationStatus(JObject p)
+        {
+            var plan = GetPlan(p);
+            var result = PlanJson(plan);
+            result["createdAt"] = Guard.IsoUtc(plan.CreatedUtc);
+            if (plan.Result != null) result["result"] = plan.Result.DeepClone();
+            if (plan.ErrorData != null) result["error"] = plan.ErrorData.DeepClone();
+            return result;
+        }
+
+        private object ResolvePlanTarget(Session s, PlanRecord plan)
+        {
+            object target;
+            if (plan.TargetObjectRef != null)
+            {
+                target = plan.TargetObjectRef;
+            }
+            else
+            {
+                var segments = ValidatePath(plan.EffectiveTargetPath, true);
+                target = ResolvePath(s, segments);
+            }
+            if (plan.ServiceTypeName != null)
+            {
+                var service = Reflect.TryGetService(target, plan.ServiceTypeName);
+                if (service == null)
+                    throw WorkerException.Unsupported(
+                        "target no longer exposes service " + plan.ServiceTypeName,
+                        new JObject { ["gap"] = "service-not-found", ["service"] = plan.ServiceTypeName });
+                target = service;
+            }
+            return target;
+        }
+
+        private JObject OperationApply(JObject p)
+        {
+            var plan = GetPlan(p);
+            string planHash = Guard.GetString(p, "planHash", true);
+            if (!string.Equals(planHash, plan.PlanHash, StringComparison.OrdinalIgnoreCase))
+                throw WorkerException.Conflict("planHash does not match the stored plan; re-plan before applying",
+                    new JObject { ["planId"] = plan.PlanId });
+            if (plan.State == "expired" || DateTime.UtcNow > plan.ExpiresUtc)
+            {
+                plan.State = "expired";
+                throw WorkerException.Conflict("plan expired at " + Guard.IsoUtc(plan.ExpiresUtc) + "; re-plan",
+                    new JObject { ["planId"] = plan.PlanId, ["expiresAt"] = Guard.IsoUtc(plan.ExpiresUtc) });
+            }
+            if (plan.State != "planned")
+                throw WorkerException.Conflict("plan is in state '" + plan.State + "' and cannot be applied again",
+                    new JObject { ["planId"] = plan.PlanId, ["state"] = plan.State });
+            if (plan.RequiresConfirmation && !Guard.GetBool(p, "confirm", false))
+                throw WorkerException.PolicyDenied(
+                    "risk " + plan.Risk + " plan requires confirm=true on operation_apply");
+            _policy.RequireWritable("operation_apply");
+            CheckDeadline("operation_apply");
+
+            var s = GetSession(new JObject { ["sessionId"] = plan.SessionId });
+            if (!string.IsNullOrWhiteSpace(Guard.GetString(p, "sessionId", false)) &&
+                !string.Equals(Guard.GetString(p, "sessionId", false), plan.SessionId, StringComparison.OrdinalIgnoreCase))
+                throw WorkerException.Validation("sessionId does not match the plan's session");
+
+            // Re-validate policy-sensitive inputs at apply time.
+            if (plan.Arguments != null) ValidateArgumentTokens(plan.Arguments);
+            if (plan.Action == "import")
+                ScanImportFileForSafety(_policy.CheckPathAllowed(
+                    Guard.GetString(plan.Params, "path", true), "import path"));
+            if (plan.Action == "export")
+                _policy.CheckPathAllowed(plan.ExportFilePath, "export path");
+
+            object target = ResolvePlanTarget(s, plan);
+            var segments = ValidatePath(plan.EffectiveTargetPath, true);
+            if (plan.Action != "export")
+                CheckTargetNotSafety(target, segments, "operation_apply " + plan.Kind);
+            CheckMemberAllowed(plan.Member, "operation_apply");
+
+            // Target-state fingerprint: reject when the world moved since plan.
+            JToken currentOld = null;
+            if (plan.Kind == "attribute_set")
+            {
+                var prop = Reflect.FindProperty(target, plan.Member);
+                if (prop != null && prop.CanRead)
+                    currentOld = Reflect.SerializeValue(prop.GetValue(target, null), 0);
+                else
+                    currentOld = Reflect.SerializeValue(
+                        Reflect.TryGetDynamicAttribute(target, plan.Member), 0);
+            }
+            string currentFingerprint = FingerprintOf(target, currentOld);
+            if (!string.Equals(currentFingerprint, plan.Fingerprint, StringComparison.Ordinal))
+                throw WorkerException.Conflict(
+                    "target state changed since the plan was created; re-plan before applying",
+                    new JObject
+                    {
+                        ["planId"] = plan.PlanId,
+                        ["snapshot"] = plan.Snapshot == null ? null : plan.Snapshot.DeepClone()
+                    });
+
+            try
+            {
+                JObject result;
+                if (plan.Kind == "attribute_set")
+                    result = ApplyAttributeSet(s, plan, target);
+                else
+                    result = ApplyMethod(s, plan, target);
+                plan.State = "applied";
+                plan.AppliedUtc = DateTime.UtcNow;
+                plan.Result = (JObject)result.DeepClone();
+                result["planId"] = plan.PlanId;
+                result["planHash"] = plan.PlanHash;
+                result["state"] = plan.State;
+                result["status"] = plan.State;
+                result["risk"] = plan.Risk;
+                result["rollbackSupported"] = plan.RollbackSupported;
+                return result;
+            }
+            catch (WorkerException wex)
+            {
+                plan.State = "failed";
+                plan.ErrorData = wex.ToData();
+                throw;
+            }
+            catch (Exception ex)
+            {
+                plan.State = "failed";
+                var wrapped = new WorkerException("INTERNAL_ERROR",
+                    "operation_apply failed: " + UnwrapMessage(ex), false, true,
+                    new JObject
+                    {
+                        ["planId"] = plan.PlanId,
+                        ["snapshot"] = plan.Snapshot == null ? null : plan.Snapshot.DeepClone(),
+                        ["recovery"] = "the operation may have partially applied; inspect the target object before retrying, " +
+                                       "and re-plan rather than re-applying this plan"
+                    });
+                plan.ErrorData = wrapped.ToData();
+                throw wrapped;
+            }
+        }
+
+        private static string UnwrapMessage(Exception ex)
+        {
+            var inner = ex;
+            while (inner is TargetInvocationException && inner.InnerException != null)
+                inner = inner.InnerException;
+            return inner.GetType().Name + ": " + inner.Message;
+        }
+
+        private JObject ApplyAttributeSet(Session s, PlanRecord plan, object target)
+        {
+            var prop = Reflect.FindProperty(target, plan.Member);
+            if (prop != null && prop.CanWrite && Reflect.IsScalarType(prop.PropertyType))
+            {
+                object value = ConvertValue(s, plan.Value, prop.PropertyType, plan.Member);
+                prop.SetValue(target, value, null);
+                var now = Reflect.SerializeValue(prop.GetValue(target, null), 0);
+                if (!JToken.DeepEquals(now, Reflect.SerializeValue(value, 0)))
+                    throw new WorkerException("INTERNAL_ERROR",
+                        "attribute " + plan.Member + " did not take the planned value (now " + now + ")",
+                        false, true, new JObject { ["oldValue"] = plan.OldValue, ["newValue"] = plan.Value });
+                return new JObject
+                {
+                    ["ok"] = true,
+                    ["member"] = plan.Member,
+                    ["oldValue"] = plan.OldValue == null ? null : plan.OldValue.DeepClone(),
+                    ["newValue"] = now,
+                    ["verified"] = true
+                };
+            }
+            // Dynamic network attribute.
+            var setMethod = Reflect.FindMethod(target, "SetAttribute", 2);
+            if (setMethod == null)
+                throw WorkerException.Unsupported("target no longer exposes SetAttribute for " + plan.Member);
+            string stringValue = (string)plan.Value;
+            ValidateIpValue(plan.Member, stringValue);
+            setMethod.Invoke(target, new object[] { plan.Member, stringValue });
+            var current = Reflect.TryGetDynamicAttribute(target, plan.Member);
+            bool verified = current != null &&
+                string.Equals(current.ToString(), stringValue, StringComparison.OrdinalIgnoreCase);
+            return new JObject
+            {
+                ["ok"] = true,
+                ["member"] = plan.Member,
+                ["oldValue"] = plan.OldValue == null ? null : plan.OldValue.DeepClone(),
+                ["newValue"] = Reflect.SerializeValue(current, 0),
+                ["verified"] = verified,
+                ["warnings"] = verified
+                    ? new JArray()
+                    : new JArray("dynamic attribute read-back did not confirm the new value; verify in TIA Portal")
+            };
+        }
+
+        private JObject ApplyMethod(Session s, PlanRecord plan, object target)
+        {
+            if (plan.Action == "export" && plan.ExportExistedBefore)
+            {
+                string backupDir = Path.Combine(s.TrackingDir, "backups");
+                Directory.CreateDirectory(backupDir);
+                string backupPath = Path.Combine(backupDir,
+                    Path.GetFileName(plan.ExportFilePath) + "." +
+                    DateTime.UtcNow.ToString("yyyyMMdd_HHmmss_fff") + ".bak");
+                File.Copy(plan.ExportFilePath, backupPath, false);
+                plan.ExportBackupPath = backupPath;
+            }
+
+            var method = SelectMethod(s, target, plan.Member, plan.Arguments);
+            var args = ConvertArguments(s, plan.Arguments, method);
+            object returned = method.Invoke(target, args);
+
+            var result = new JObject
+            {
+                ["ok"] = true,
+                ["member"] = plan.Member,
+                ["action"] = plan.Action,
+                ["returned"] = Reflect.SerializeValue(returned, 0)
+            };
+
+            if (returned != null && Reflect.IsSiemensType(returned.GetType()))
+            {
+                plan.CreatedObjectRef = returned;
+                result["createdObject"] = new JObject
+                {
+                    ["name"] = Reflect.NameOf(returned),
+                    ["type"] = Reflect.TypeNameOf(returned)
+                };
+                if (IsSafetyObject(returned, Reflect.NameOf(returned), null, null))
+                    result["warnings"] = new JArray(
+                        "created object appears safety-related; further writes to it are hard-denied");
+            }
+
+            if (plan.Action == "export")
+            {
+                var fi = new FileInfo(plan.ExportFilePath);
+                if (!fi.Exists || fi.Length == 0)
+                    throw new WorkerException("INTERNAL_ERROR",
+                        "export reported success but the file is missing or empty: " + plan.ExportFilePath,
+                        false, true, new JObject { ["path"] = plan.ExportFilePath });
+                result["exportPath"] = plan.ExportFilePath;
+                result["exportBytes"] = fi.Length;
+                result["exportSha256"] = Guard.Sha256FileHex(plan.ExportFilePath);
+                result["verified"] = true;
+                if (plan.ExportBackupPath != null)
+                    result["previousFileBackup"] = plan.ExportBackupPath;
+            }
+            if (plan.Member == "Delete")
+            {
+                // Verify the path no longer resolves when it was path-addressed.
+                bool gone = false;
+                if (plan.TargetObjectRef == null)
+                {
+                    try { ResolvePath(s, ValidatePath(plan.EffectiveTargetPath, true)); }
+                    catch (WorkerException wex) { gone = wex.Code == "NOT_FOUND"; }
+                    catch { gone = false; }
+                }
+                result["verifiedDeleted"] = gone;
+                if (!gone)
+                    result["warnings"] = new JArray(
+                        "delete returned without error but the target path still resolves (or was reference-addressed); verify in TIA Portal");
+            }
+            return result;
+        }
+
+        private JObject OperationRollback(JObject p)
+        {
+            var plan = GetPlan(p);
+            if (plan.State != "applied")
+                throw WorkerException.Conflict(
+                    "only an applied plan can be rolled back; this plan is '" + plan.State + "'",
+                    new JObject { ["planId"] = plan.PlanId, ["state"] = plan.State });
+            if (plan.RequiresConfirmation && !Guard.GetBool(p, "confirm", false))
+                throw WorkerException.PolicyDenied("rollback of a risk " + plan.Risk + " plan requires confirm=true");
+            _policy.RequireWritable("operation_rollback");
+            CheckDeadline("operation_rollback");
+            var s = GetSession(new JObject { ["sessionId"] = plan.SessionId });
+
+            if (!plan.RollbackSupported || plan.RollbackKind == "none")
+                throw WorkerException.Unsupported(
+                    "rollback is not supported for this operation; manual recovery is required",
+                    new JObject
+                    {
+                        ["planId"] = plan.PlanId,
+                        ["snapshot"] = plan.Snapshot == null ? null : plan.Snapshot.DeepClone(),
+                        ["recovery"] = "restore from a prior export/backup, re-import the backup XML via a curated import plan, " +
+                                       "or recreate the object manually in TIA Portal. The sandbox source project copy is untouched."
+                    });
+
+            try
+            {
+                JObject result;
+                if (plan.RollbackKind == "attribute")
+                {
+                    var target = ResolvePlanTarget(s, plan);
+                    var prop = Reflect.FindProperty(target, plan.Member);
+                    if (prop != null && prop.CanWrite && Reflect.IsScalarType(prop.PropertyType))
+                    {
+                        object old = ConvertValue(s, plan.OldValue, prop.PropertyType, plan.Member);
+                        prop.SetValue(target, old, null);
+                        var now = Reflect.SerializeValue(prop.GetValue(target, null), 0);
+                        result = new JObject
+                        {
+                            ["ok"] = true,
+                            ["member"] = plan.Member,
+                            ["restoredValue"] = now,
+                            ["verified"] = JToken.DeepEquals(now, plan.OldValue)
+                        };
+                    }
+                    else
+                    {
+                        var setMethod = Reflect.FindMethod(target, "SetAttribute", 2);
+                        if (setMethod == null || plan.OldValue == null || plan.OldValue.Type != JTokenType.String)
+                            throw WorkerException.Unsupported(
+                                "cannot restore dynamic attribute " + plan.Member + " (no SetAttribute or no string snapshot)",
+                                new JObject { ["recovery"] = "set " + plan.Member + " back to " + plan.OldValue + " manually in TIA Portal" });
+                        setMethod.Invoke(target, new object[] { plan.Member, (string)plan.OldValue });
+                        result = new JObject
+                        {
+                            ["ok"] = true,
+                            ["member"] = plan.Member,
+                            ["restoredValue"] = plan.OldValue.DeepClone(),
+                            ["verified"] = string.Equals(
+                                (Reflect.TryGetDynamicAttribute(target, plan.Member) ?? "").ToString(),
+                                (string)plan.OldValue, StringComparison.OrdinalIgnoreCase)
+                        };
+                    }
+                }
+                else if (plan.RollbackKind == "createdObject")
+                {
+                    if (plan.CreatedObjectRef == null)
+                        throw WorkerException.Unsupported(
+                            "the applied operation returned no created object reference, so automatic rollback cannot identify what to delete",
+                            new JObject
+                            {
+                                ["planId"] = plan.PlanId,
+                                ["snapshot"] = plan.Snapshot == null ? null : plan.Snapshot.DeepClone(),
+                                ["recovery"] = "inspect the target collection and delete the created object via a delete_item plan or manually in TIA Portal"
+                            });
+                    if (IsSafetyObject(plan.CreatedObjectRef, Reflect.NameOf(plan.CreatedObjectRef), null, null))
+                        throw WorkerException.SafetyDenied("created object is safety-related; rollback delete is hard-denied");
+                    string createdName = Reflect.NameOf(plan.CreatedObjectRef);
+                    if (!Reflect.TryDelete(plan.CreatedObjectRef))
+                        throw WorkerException.Unsupported(
+                            "created object does not expose Delete() via reflection; automatic rollback unavailable",
+                            new JObject { ["recovery"] = "delete '" + createdName + "' manually in TIA Portal" });
+                    result = new JObject
+                    {
+                        ["ok"] = true,
+                        ["deletedCreatedObject"] = createdName,
+                        ["verified"] = true
+                    };
+                }
+                else if (plan.RollbackKind == "exportFile")
+                {
+                    if (plan.ExportExistedBefore && plan.ExportBackupPath != null && File.Exists(plan.ExportBackupPath))
+                    {
+                        File.Copy(plan.ExportBackupPath, plan.ExportFilePath, true);
+                        result = new JObject
+                        {
+                            ["ok"] = true,
+                            ["restoredFile"] = plan.ExportFilePath,
+                            ["fromBackup"] = plan.ExportBackupPath,
+                            ["verified"] = Guard.Sha256FileHex(plan.ExportFilePath) ==
+                                           Guard.Sha256FileHex(plan.ExportBackupPath)
+                        };
+                    }
+                    else if (!plan.ExportExistedBefore && File.Exists(plan.ExportFilePath))
+                    {
+                        File.Delete(plan.ExportFilePath);
+                        result = new JObject
+                        {
+                            ["ok"] = true,
+                            ["deletedFile"] = plan.ExportFilePath,
+                            ["verified"] = !File.Exists(plan.ExportFilePath)
+                        };
+                    }
+                    else
+                    {
+                        throw WorkerException.Unsupported(
+                            "export file state changed since apply; automatic rollback unavailable",
+                            new JObject { ["recovery"] = "inspect " + plan.ExportFilePath + " manually" });
+                    }
+                }
+                else
+                {
+                    throw WorkerException.Unsupported("unknown rollback kind: " + plan.RollbackKind);
+                }
+
+                plan.State = "rolledBack";
+                plan.RolledBackUtc = DateTime.UtcNow;
+                result["planId"] = plan.PlanId;
+                result["status"] = plan.State;
+                result["state"] = plan.State;
+                return result;
+            }
+            catch (WorkerException) { throw; }
+            catch (Exception ex)
+            {
+                throw new WorkerException("INTERNAL_ERROR",
+                    "operation_rollback failed: " + UnwrapMessage(ex), false, true,
+                    new JObject
+                    {
+                        ["planId"] = plan.PlanId,
+                        ["snapshot"] = plan.Snapshot == null ? null : plan.Snapshot.DeepClone(),
+                        ["recovery"] = "rollback may have partially applied; inspect the target before retrying"
+                    });
+            }
+        }
+    }
+}

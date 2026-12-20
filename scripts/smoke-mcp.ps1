@@ -29,6 +29,7 @@ $psi.RedirectStandardOutput = $true
 $psi.RedirectStandardError = $true
 $psi.EnvironmentVariables['TIA_MCP_WORKER'] = $Worker
 $psi.EnvironmentVariables['TIA_MCP_TIMEOUT_SEC'] = '120'
+$psi.EnvironmentVariables['TIA_MCP_ALLOW_MOCK'] = '1'
 # 运行时在用户目录（非系统级安装），apphost 需要 DOTNET_ROOT 才能找到 .NET 10
 $userDotnet = Join-Path $env:USERPROFILE '.dotnet'
 if (Test-Path (Join-Path $userDotnet 'dotnet.exe')) {
@@ -78,7 +79,7 @@ try {
     $init = Invoke-Mcp 'initialize' @{
         protocolVersion = '2025-06-18'
         capabilities    = @{}
-        clientInfo      = @{ name = 'smoke-test'; version = '0.1.0' }
+        clientInfo      = @{ name = 'smoke-test'; version = '0.2.0-dev' }
     }
     Check 'initialize 返回 serverInfo' ($null -ne $init.result.serverInfo) ($init | ConvertTo-Json -Depth 5 -Compress)
     Invoke-Mcp 'notifications/initialized' $null -Notification | Out-Null
@@ -86,7 +87,7 @@ try {
     # 2) tools/list
     $list = Invoke-Mcp 'tools/list' @{}
     $names = @($list.result.tools | ForEach-Object { $_.name })
-    Check "tools/list 返回 13 个工具 (实际 $($names.Count))" ($names.Count -eq 13) ($names -join ', ')
+    Check "tools/list 返回 29 个工具 (实际 $($names.Count))" ($names.Count -eq 29) ($names -join ', ')
     Check 'tools/list 包含 tia_generate_from_scl' ($names -contains 'tia_generate_from_scl')
     Check 'tools/list 包含 tia_list_tags / tia_list_types / tia_create_tags' (($names -contains 'tia_list_tags') -and ($names -contains 'tia_list_types') -and ($names -contains 'tia_create_tags'))
 
@@ -118,7 +119,7 @@ try {
 
     # 6) generate_from_scl（含中文注释，验证 UTF-8 链路）
     $scl = @'
-FUNCTION_BLOCK "FB_Motor"
+FUNCTION_BLOCK "FB_SmokeMotor"
 { S7_Optimized_Access := 'TRUE' }
 VERSION : 0.1
    VAR_INPUT
@@ -133,16 +134,16 @@ BEGIN
 END_FUNCTION_BLOCK
 '@
     $gen = Call-Tool 'tia_generate_from_scl' @{ session_id = $sid; source_name = 'AI_Motor'; scl = $scl }
-    Check 'tia_generate_from_scl 首次生成成功' ($gen.ok -eq $true -and @($gen.blocksNowExisting | Where-Object name -eq 'FB_Motor').Count -eq 1) ($gen | ConvertTo-Json -Depth 6 -Compress)
+    Check 'tia_generate_from_scl 首次生成成功' ($gen.ok -eq $true -and @($gen.blocksNowExisting | Where-Object name -eq 'FB_SmokeMotor').Count -eq 1) ($gen | ConvertTo-Json -Depth 6 -Compress)
 
     # 7) 再生成一次：应被覆盖保护拦截
     $gen2 = Call-Tool 'tia_generate_from_scl' @{ session_id = $sid; source_name = 'AI_Motor2'; scl = $scl }
-    Check '重复生成被拒绝且列出 conflicts' ($gen2.ok -eq $false -and @($gen2.conflicts) -contains 'FB_Motor') ($gen2 | ConvertTo-Json -Compress)
+    Check '重复生成被拒绝且列出 conflicts' ($gen2.ok -eq $false -and ((@($gen2.conflicts) -contains 'FB_SmokeMotor') -or (@($gen2.error.details.conflicts) -contains 'FB_SmokeMotor'))) ($gen2 | ConvertTo-Json -Compress)
 
     # 8) overwrite=true 放行，且覆盖前有块级备份
     $gen3 = Call-Tool 'tia_generate_from_scl' @{ session_id = $sid; source_name = 'AI_Motor3'; scl = $scl; overwrite = $true }
     Check 'overwrite=true 重新生成成功' ($gen3.ok -eq $true)
-    Check 'overwrite=true 返回旧块备份路径 backups' (@($gen3.backups | Where-Object name -eq 'FB_Motor').Count -eq 1 -and $gen3.backups[0].backupPath) ($gen3 | ConvertTo-Json -Depth 6 -Compress)
+    Check 'overwrite=true 返回旧块备份路径 backups' (@($gen3.backups | Where-Object name -eq 'FB_SmokeMotor').Count -eq 1 -and $gen3.backups[0].backupPath) ($gen3 | ConvertTo-Json -Depth 6 -Compress)
 
     # 9) 带 SYNTAX_ERROR 标记的块 → compile 应报错（闭环验证）
     $badScl = @'
@@ -162,8 +163,8 @@ END_FUNCTION_BLOCK
     Check 'project_info 返回 PLC_1' ($info.devices[0].plc -eq 'PLC_1') ($info | ConvertTo-Json -Compress)
 
     # 11) export_block
-    $exp = Call-Tool 'tia_export_block' @{ session_id = $sid; block_name = 'FB_Motor' }
-    Check 'export_block 返回 XML' ($exp.xml -like '*FB_Motor*')
+    $exp = Call-Tool 'tia_export_block' @{ session_id = $sid; block_name = 'FB_SmokeMotor' }
+    Check 'export_block 返回 XML' ($exp.xml -like '*FB_SmokeMotor*')
 
     # 12) save + close
     $saved = Call-Tool 'tia_project_save' @{ session_id = $sid }

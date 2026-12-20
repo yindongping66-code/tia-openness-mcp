@@ -1,12 +1,29 @@
 {
-  "mcpServers": {
-    "tia-portal-v20": {
-      "command": "C:\\Tools\\tia-openness-mcp\\app\\TiaMcp.Server.exe",
-      "args": [],
-      "env": {
-        "TIA_MCP_WORKER": "C:\\Tools\\tia-openness-mcp\\app\\TiaMcp.Worker.exe",
-        "TIA_MCP_TIMEOUT_SEC": "600"
-      }
+    "mcpServers": {
+        "tia-portal-mock": {
+            "args": [],
+            "command": "C:\\Tools\\tia-openness-mcp\\app\\TiaMcp.Server.exe",
+            "env": {
+                "TIA_MCP_ALLOW_MOCK": "1",
+                "TIA_MCP_TIMEOUT_SEC": "120",
+                "TIA_MCP_WORKER": "C:\\Tools\\tia-openness-mcp\\mock\\TiaMcp.MockWorker.exe"
+            }
+        },
+        "tia-portal-v20": {
+            "args": [],
+            "command": "C:\\Tools\\tia-openness-mcp\\app\\TiaMcp.Server.exe",
+            "env": {
+                "TIA_MCP_ALLOWED_ROOTS": "D:\\TIA\\Projects",
+                "TIA_MCP_ALLOW_DOWNLOAD": "0",
+                "TIA_MCP_ALLOW_FORCE": "0",
+                "TIA_MCP_ALLOW_MOCK": "0",
+                "TIA_MCP_ALLOW_ONLINE": "0",
+                "TIA_MCP_MAX_INPUT_KB": "1024",
+                "TIA_MCP_MAX_PROJECT_COPY_MB": "2048",
+                "TIA_MCP_READ_ONLY": "0",
+                "TIA_MCP_TIMEOUT_SEC": "600",
+                "TIA_MCP_WORKER": "C:\\Tools\\tia-openness-mcp\\app\\TiaMcp.Worker.exe"
+            }
+        }
     }
-  }
 }
