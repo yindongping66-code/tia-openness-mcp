@@ -1,6 +1,6 @@
 # API 覆盖矩阵（v0.2.0-dev）
 
-> 状态口径：**真实 Worker** = V20 Worker 中有实现路径，但仍需 Windows + TIA V20 真机验证；**Mock** = MockWorker 可模拟并已标注 mock；**计划/通用层** = 只能经 plan/apply 白名单通用层尝试，目标对象/成员不存在时返回结构化 `UNSUPPORTED`；**未实现** = 本轮没有执行路径；**官方不支持/硬拒绝** = Siemens 官方 API 不支持或本项目安全策略禁止。
+> 状态口径：**真实 Worker** = V20 Worker 中有实现路径（核心路径已于 2026-12-21 在 Windows + TIA V20 真机验证，见下「真机验证记录」；未列入记录的能力仍需逐项真机验证）；**Mock** = MockWorker 可模拟并已标注 mock；**计划/通用层** = 只能经 plan/apply 白名单通用层尝试，目标对象/成员不存在时返回结构化 `UNSUPPORTED`；**未实现** = 本轮没有执行路径；**官方不支持/硬拒绝** = Siemens 官方 API 不支持或本项目安全策略禁止。
 >
 > 本项目不宣称“所有 Siemens API 已完成”。可辩护边界是：指定版本 TIA Portal 工程自动化，以 TIA Portal Openness 为核心；相邻适配器与运行时 API 分开列示。V20 Update 7 与 V21.1 在 2026-12-20 均为 actively supported；V21/V21.1 是模块化程序集 + .NET Framework 4.8 的架构断点，双版本支持需要双适配器/双宿主。本轮真实 Worker 目标是 V20，V21/V21.1 仅做探测与架构预留。
 
@@ -59,4 +59,10 @@ OPC UA、S7 PUT/GET、CPU Web API、WinCC Unified Runtime ODK/OpenPipe/GraphQL�
 
 - 真实 Worker：V20、.NET Framework 4.8/x64、引用本机 `Siemens.Engineering.dll`，Copy Local 关闭；不复制或再分发 Siemens 程序集。
 - V21/V21.1：模块化程序集位于 `PublicAPI\V21\net48\` / `PublicAPI\V21.1\net48\`，需要独立 Worker 宿主与真机矩阵；本轮只探测/报告，不宣称支持。
-- Mock 成功不证明真实 TIA 行为；所有真实 Worker 新能力都必须在 Windows + TIA V20 上按发布说明逐项验证。
+- Mock 成功不证明真实 TIA 行为；未列入下方真机验证记录的真实 Worker 能力，仍必须在 Windows + TIA V20 上逐项验证。
+
+## 真机验证记录（2026-12-21，TIA Portal V20）
+
+三轴 V90 工程全流程 41 步完成，编译 0 错误 1 警告（工艺报警文本列表缺失），未下载/在线/强制。已验证：项目创建/保存/关闭；硬件目录检索与设备创建（S7-1511-1 PN FW V4.0、3× SINAMICS V90 PN GSD、KTP700 Basic PN、16DI/16DO）；模块插入；子网创建、节点连接与 IP 设置；IO 系统创建与驱动连接；3 个 `TO_PositioningAxis` V8.0 创建；报文 102 子模块插入驱动项并经 `AxisHardwareConnectionProvider` 与 TO 关联；IO 变量表创建；9 个 LAD 块 SimaticML XML 导入；整机编译。
+
+未验证/缺口：报文 105 在 V90 GSD 子模块列表中不存在，报文 102 仅为明确标注的可编译替代（105 需 Startdrive 集成路线）；TO 机械/回零/软限位/动态参数未逐项设置；HMI 画面与变量未生成；PROFINET 设备名、IRT 模式与发送周期未设置；在线/下载/强制、Safety、V21/V21.1、PLCSIM/Test Suite 均未启用或未验证。

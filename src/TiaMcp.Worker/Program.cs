@@ -273,7 +273,7 @@ namespace TiaMcp.Worker
                 ["id"] = id == null ? JValue.CreateNull() : id.DeepClone(),
                 ["result"] = result
             };
-            lock (WriteLock) stdout.WriteLine(resp.ToString(Formatting.None));
+            lock (WriteLock) stdout.WriteLine(resp.ToString(Newtonsoft.Json.Formatting.None));
         }
 
         private static void WriteError(StreamWriter stdout, JToken id, int numericCode, WorkerException error)
@@ -289,7 +289,7 @@ namespace TiaMcp.Worker
                     ["data"] = error.ToData()
                 }
             };
-            lock (WriteLock) stdout.WriteLine(resp.ToString(Formatting.None));
+            lock (WriteLock) stdout.WriteLine(resp.ToString(Newtonsoft.Json.Formatting.None));
         }
 
         internal static void Log(string msg)

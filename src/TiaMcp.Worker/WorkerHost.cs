@@ -79,7 +79,7 @@ namespace TiaMcp.Worker
             "list_blocks", "list_tags", "list_types", "create_tags",
             "export_block", "generate_from_scl", "compile",
             "project_save", "project_close",
-            "list_hardware", "list_networks", "list_technology_objects",
+            "list_hardware", "list_networks", "list_technology_objects", "catalog_find",
             "list_drives", "list_hmi", "list_libraries",
             "object_browse", "object_get", "attribute_get",
             "operation_plan", "operation_apply", "operation_status", "operation_rollback",
@@ -238,6 +238,7 @@ namespace TiaMcp.Worker
                 case "project_save": return ProjectSave(p);
                 case "project_close": return ProjectClose(p);
                 case "list_hardware": return ListDomain(p, "hardware");
+                case "catalog_find": return CatalogFind(p);
                 case "list_networks": return ListDomain(p, "network");
                 case "list_technology_objects": return ListDomain(p, "technology");
                 case "list_drives": return ListDomain(p, "drive");
@@ -255,11 +256,49 @@ namespace TiaMcp.Worker
             }
         }
 
+        private JObject CatalogFind(JObject p)
+        {
+            string query = Guard.GetString(p, "query", true);
+            if (query.Length > 256) throw WorkerException.Validation("query exceeds 256 characters");
+            long limit = Guard.GetLongOrNull(p, "limit") ?? 200;
+            if (limit < 1 || limit > 1000) throw WorkerException.Validation("limit must be 1..1000");
+            var catalogProp = Tia.GetType().GetProperty("HardwareCatalog");
+            if (catalogProp == null) throw WorkerException.Unsupported("TiaPortal.HardwareCatalog is not available in this Openness version");
+            object catalog = catalogProp.GetValue(Tia, null);
+            var find = catalog.GetType().GetMethods().FirstOrDefault(m => m.Name == "Find" && m.GetParameters().Length == 1 && m.GetParameters()[0].ParameterType == typeof(string));
+            if (find == null) throw WorkerException.Unsupported("HardwareCatalog.Find(string) is not available in this Openness version");
+            var entries = new JArray();
+            var found = find.Invoke(catalog, new object[] { query }) as System.Collections.IEnumerable;
+            if (found != null)
+            {
+                foreach (object entry in found)
+                {
+                    if (entries.Count >= limit) break;
+                    var item = new JObject();
+                    foreach (var prop in entry.GetType().GetProperties())
+                    {
+                        if (prop.GetIndexParameters().Length > 0) continue;
+                        try
+                        {
+                            object value = prop.GetValue(entry, null);
+                            if (value == null) item[prop.Name] = null;
+                            else if (value is string || value is bool || value is int || value is long || value is double)
+                                item[prop.Name] = JToken.FromObject(value);
+                            else item[prop.Name] = value.ToString();
+                        }
+                        catch { }
+                    }
+                    entries.Add(item);
+                }
+            }
+            return new JObject { ["ok"] = true, ["query"] = query, ["count"] = entries.Count, ["entries"] = entries };
+        }
+
         private static string HashParamsWithoutMeta(JObject p)
         {
             var clone = (JObject)p.DeepClone();
             clone.Remove("_meta");
-            return Guard.Sha256Hex(clone.ToString(Formatting.None));
+            return Guard.Sha256Hex(clone.ToString(Newtonsoft.Json.Formatting.None));
         }
 
         private void RememberIdempotency(string key, string method, string paramsHash, JObject result, JObject errorData)
@@ -689,7 +728,7 @@ namespace TiaMcp.Worker
                 };
                 string path = Path.Combine(s.TrackingDir, "manifest.json");
                 string tmp = path + ".tmp";
-                File.WriteAllText(tmp, manifest.ToString(Formatting.Indented), new UTF8Encoding(false));
+                File.WriteAllText(tmp, manifest.ToString(Newtonsoft.Json.Formatting.Indented), new UTF8Encoding(false));
                 if (File.Exists(path)) File.Delete(path);
                 File.Move(tmp, path);
                 s.LastManifestWriteUtc = DateTime.UtcNow;
@@ -1507,7 +1546,7 @@ namespace TiaMcp.Worker
                 throw WorkerException.Validation("tags is required (array of {name, type, address})");
             if (arr.Count > 1000)
                 throw WorkerException.Validation("tags exceeds 1000 entries per request");
-            Guard.CheckInputSize(arr.ToString(Formatting.None), _policy.MaxInputBytes, "tags input");
+            Guard.CheckInputSize(arr.ToString(Newtonsoft.Json.Formatting.None), _policy.MaxInputBytes, "tags input");
 
             // ---- full prevalidation before any mutation ----
             var specs = new List<TagSpec>();

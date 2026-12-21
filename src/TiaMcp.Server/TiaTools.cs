@@ -23,7 +23,7 @@ public sealed class TiaTools
     private static readonly string[] PlanActions =
     {
         "create_device", "plug_module", "delete_item", "create_subnet", "connect_node",
-        "create_io_system", "connect_io", "create_technology_object", "delete_technology_object",
+        "create_io_system", "connect_io", "create_technology_object", "delete_technology_object", "connect_technology_object_drive",
         "instantiate_library", "import", "export"
     };
 
@@ -297,6 +297,14 @@ public sealed class TiaTools
         CancellationToken ct = default)
         => RunAsync("list_hardware", "R0", true, () => ListParams(session_id, plc, offset, limit), ct);
 
+    [McpServerTool(Name = "tia_hardware_catalog_find", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = true),
+     Description("只读检索本机 TIA 硬件目录（HardwareCatalog.Find）：按订货号/名称/关键词返回 TypeIdentifier、ArticleNumber、版本等，创建设备前先查本机目录，不要猜订货号。")]
+    public Task<string> HardwareCatalogFind(
+        [Description("检索词：订货号、设备名或关键词")] string query,
+        [Description("最多返回条数，默认 200")] int limit = 200,
+        CancellationToken ct = default)
+        => RunAsync("catalog_find", "R0", true, () => new JsonObject { ["query"] = query, ["limit"] = limit }, ct);
+
     [McpServerTool(Name = "tia_list_networks", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = true),
      Description("列出网络组态：子网、IO 系统、节点连接。分页 offset/limit，默认 limit=200。")]
     public Task<string> ListNetworks(
@@ -407,7 +415,7 @@ public sealed class TiaTools
         [Description("attribute_set 的新值，JSON 字符串")] string? value_json = null,
         [Description("method_call 参数，JSON 数组字符串；对象引用 {\"$objectPath\":[...]}，枚举 {\"$enum\":\"Full.Type.Name\",\"value\":\"Member\"}")] string? arguments_json = null,
         [Description("领域：hardware|network|technology|drive|hmi|library|import_export|plc")] string? domain = null,
-        [Description("curated 动作：create_device|plug_module|delete_item|create_subnet|connect_node|create_io_system|connect_io|create_technology_object|delete_technology_object|instantiate_library|import|export")] string? action = null,
+        [Description("curated 动作：create_device|plug_module|delete_item|create_subnet|connect_node|create_io_system|connect_io|create_technology_object|delete_technology_object|connect_technology_object_drive|instantiate_library|import|export")] string? action = null,
         [Description("curated 动作参数，JSON 对象字符串")] string? params_json = null,
         CancellationToken ct = default)
         => RunAsync("operation_plan", "R0", true, () =>

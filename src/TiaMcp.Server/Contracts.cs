@@ -28,7 +28,7 @@ public static class TiaContract
         "tia_project_save", "tia_project_close",
         // v0.2 新增 16 个
         "tia_capabilities", "tia_session_list", "tia_project_context",
-        "tia_list_hardware", "tia_list_networks", "tia_list_technology_objects",
+        "tia_list_hardware", "tia_hardware_catalog_find", "tia_list_networks", "tia_list_technology_objects",
         "tia_list_drives", "tia_list_hmi", "tia_list_libraries",
         "tia_object_browse", "tia_object_get", "tia_attribute_get",
         "tia_operation_plan", "tia_operation_apply", "tia_operation_status",

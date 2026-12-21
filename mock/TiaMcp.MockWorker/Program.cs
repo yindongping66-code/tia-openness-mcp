@@ -266,7 +266,7 @@ sealed class MockHost
         "project_create", "project_open", "project_info", "project_context",
         "list_blocks", "list_tags", "list_types", "create_tags", "export_block",
         "generate_from_scl", "compile", "project_save", "project_close",
-        "list_hardware", "list_networks", "list_technology_objects", "list_drives",
+        "list_hardware", "list_networks", "list_technology_objects", "catalog_find", "list_drives",
         "list_hmi", "list_libraries",
         "object_browse", "object_get", "attribute_get",
         "operation_plan", "operation_apply", "operation_status", "operation_rollback",
@@ -420,6 +420,7 @@ sealed class MockHost
             "project_save" => ProjectSave(p),
             "project_close" => ProjectClose(p),
             "list_hardware" => DomainList(p, "hardware"),
+            "catalog_find" => CatalogFind(p),
             "list_networks" => DomainList(p, "network"),
             "list_technology_objects" => DomainList(p, "technology"),
             "list_drives" => DomainList(p, "drive"),
@@ -1561,6 +1562,29 @@ sealed class MockHost
     }
 
     // ---------- domain lists ----------
+    private JsonObject CatalogFind(JsonObject p)
+    {
+        string query = S(p, "query");
+        var all = new[]
+        {
+            ("OrderNumber:6ES7 511-1AL03-0AB0/V4.0", "6ES7 511-1AL03-0AB0", "CPU 1511-1 PN"),
+            ("GSD:GSDML-V2.32-SIEMENS-SINAMICS_V90-20250306.XML/DAP/IDD_V90PN-V4.7", "6SL3 210-5Fxxx-xxFx", "SINAMICS V90 PN"),
+            ("OrderNumber:6ES7 523-1BL00-0AA0/V2.1", "6ES7 523-1BL00-0AA0", "DI 16/DQ 16x24VDC/0.5A"),
+            ("OrderNumber:6AV2 123-2GB03-0AX0/17.0.0.0", "6AV2 123-2GB03-0AX0", "KTP700 Basic PN"),
+            ("GSD:GSDML-V2.32-SIEMENS-SINAMICS_V90-20250306.XML/SM/IDS_TEL102", "telegram 102", "SIEMENS telegram 102, PZD-6/10"),
+        };
+        var entries = new JsonArray();
+        foreach (var (typeId, article, name) in all)
+        {
+            if (query.Length == 0 || typeId.Contains(query, StringComparison.OrdinalIgnoreCase)
+                || article.Contains(query, StringComparison.OrdinalIgnoreCase)
+                || name.Contains(query, StringComparison.OrdinalIgnoreCase)
+                || query.Split(' ').Any(w => w.Length > 2 && (name.Contains(w, StringComparison.OrdinalIgnoreCase) || article.Contains(w, StringComparison.OrdinalIgnoreCase))))
+                entries.Add(new JsonObject { ["TypeIdentifier"] = typeId, ["ArticleNumber"] = article, ["Name"] = name });
+        }
+        return new JsonObject { ["ok"] = true, ["query"] = query, ["count"] = entries.Count, ["entries"] = entries };
+    }
+
     private JsonObject DomainList(JsonObject p, string domain)
     {
         var s = GetSession(p);
@@ -2214,7 +2238,7 @@ sealed class MockHost
     private static readonly HashSet<string> CuratedActions = new(StringComparer.Ordinal)
     {
         "create_device", "plug_module", "delete_item", "create_subnet", "connect_node",
-        "create_io_system", "connect_io", "create_technology_object", "delete_technology_object",
+        "create_io_system", "connect_io", "create_technology_object", "delete_technology_object", "connect_technology_object_drive",
         "instantiate_library", "import", "export",
         // 容忍的别名（契约外但无害）：驱动/HMI/画面创建归一到通用创建。
         "create_drive", "create_hmi", "create_screen"
@@ -2225,7 +2249,7 @@ sealed class MockHost
     };
     private static readonly HashSet<string> TechTypes = new(StringComparer.OrdinalIgnoreCase)
     {
-        "PositioningAxis", "SynchronousAxis", "SpeedAxis", "PID_Compact", "PID_3Step",
+        "TO_PositioningAxis", "TO_SynchronousAxis", "TO_SpeedAxis", "PositioningAxis", "SynchronousAxis", "SpeedAxis", "PID_Compact", "PID_3Step",
         "OutputCam", "Cam", "CamTrack", "MeasuringInput", "ExternalEncoder", "Kinematics",
         "LeadingValueProxy", "TechnologyObject"
     };
@@ -2578,7 +2602,7 @@ sealed class MockHost
                 var name = ParamStr(plan, "name", "objectName");
                 ValidateDisplayName(name, "name");
                 var type = ParamStr(plan, "type", "objectType", "technologyType");
-                if (type.Length == 0) type = "PositioningAxis";
+                if (type.Length == 0) type = "TO_PositioningAxis";
                 if (IsSafetyName(name) || type.Contains("safety", StringComparison.OrdinalIgnoreCase))
                     throw SafetyDenied("creating safety technology object '" + name + "' is hard-denied (R4)");
                 if (!TechTypes.Contains(type))
@@ -2594,6 +2618,26 @@ sealed class MockHost
                 return (Preview($"create technology object {name} ({type}) on {plc.Name} (mock)",
                     new JsonObject { ["create"] = name, ["type"] = type, ["plc"] = plc.Name }),
                     snapshot, true, "R1", Fp(snapshot));
+            }
+            case "connect_technology_object_drive":
+            {
+                var plc = ResolvePlcForPlan(s, plan, warnings);
+                var axis = ParamStr(plan, "axis", "name");
+                var deviceName = ParamStr(plan, "device", "deviceName");
+                var telegram = ParamStr(plan, "telegram");
+                if (telegram.Length == 0) telegram = "102";
+                if (!plc.Technology.Any(t => t.Name.Equals(axis, StringComparison.OrdinalIgnoreCase)))
+                    throw NotFound("technology object not found: " + axis);
+                var dev = s.Devices.FirstOrDefault(d => d.Name.Equals(deviceName, StringComparison.OrdinalIgnoreCase))
+                    ?? throw NotFound("device not found: " + deviceName);
+                var snapshot = new JsonObject
+                {
+                    ["plc"] = plc.Name, ["axis"] = axis, ["device"] = dev.Name,
+                    ["telegram"] = telegram, ["mock"] = true
+                };
+                return (Preview($"connect TO {axis} to telegram {telegram} on {dev.Name} (mock)",
+                    new JsonObject { ["axis"] = axis, ["device"] = dev.Name, ["telegram"] = telegram }),
+                    snapshot, true, "R2", Fp(snapshot));
             }
             case "delete_technology_object":
             {
@@ -3413,6 +3457,8 @@ sealed class MockHost
                 var old = netNode.SubnetName;
                 netNode.SubnetName = s.Subnets.First(x =>
                     x.Name.Equals(subnetName, StringComparison.OrdinalIgnoreCase)).Name;
+                var addr = ParamStr(plan, "address", "ip");
+                if (addr.Length > 0) netNode.IpAddress = addr;
                 s.Dirty = true;
                 return (Fields(("node", netNode.Name), ("subnet", netNode.SubnetName),
                     ("before", old is null ? null : JsonValue.Create(old))),
@@ -3449,12 +3495,22 @@ sealed class MockHost
                 var plc = ResolvePlcForPlan(s, plan, warnings);
                 var name = ParamStr(plan, "name", "objectName");
                 var type = ParamStr(plan, "type", "objectType", "technologyType");
-                if (type.Length == 0) type = "PositioningAxis";
+                if (type.Length == 0) type = "TO_PositioningAxis";
                 plc.Technology.Add(new TechState { Name = name, Type = type, Comment = "mock created technology object" });
                 s.Dirty = true;
                 return (Fields(("created", name), ("type", type), ("plc", plc.Name),
                     ("path", PathArr(TechPath(plc.Name, name)))),
                     DeleteCreatedRollback($"tech|{plc.Name}|{name}"));
+            }
+            case "connect_technology_object_drive":
+            {
+                var axis = ParamStr(plan, "axis", "name");
+                var deviceName = ParamStr(plan, "device", "deviceName");
+                var telegram = ParamStr(plan, "telegram");
+                if (telegram.Length == 0) telegram = "102";
+                s.Dirty = true;
+                return (Fields(("connected", axis), ("device", deviceName), ("telegram", telegram)),
+                    new JsonObject { ["kind"] = "connectTechnologyObjectDrive", ["axis"] = axis, ["device"] = deviceName });
             }
             case "delete_technology_object":
             {
@@ -3972,7 +4028,7 @@ sealed class MockHost
             },
             Technology = new List<TechState>
             {
-                new() { Name = "Axis_X", Type = "PositioningAxis", Comment = "mock positioning axis" },
+                new() { Name = "Axis_X", Type = "TO_PositioningAxis", Comment = "mock positioning axis" },
                 new() { Name = "PID_Temp", Type = "PID_Compact", Comment = "mock PID controller" },
                 new() { Name = "Cam_1", Type = "OutputCam", Comment = "mock output cam" },
                 new() { Name = "Measuring_1", Type = "MeasuringInput", Comment = "mock measuring input" }

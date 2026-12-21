@@ -8,6 +8,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using Newtonsoft.Json.Linq;
 using Siemens.Engineering;
+using Siemens.Engineering.HW;
 using Siemens.Engineering.SW;
 
 namespace TiaMcp.Worker
@@ -313,6 +314,23 @@ namespace TiaMcp.Worker
             }
             catch { return null; }
         }
+
+        /// <summary>GetService&lt;T&gt;() where T is found by simple type name in the Siemens assembly.</summary>
+        public static object TryGetServiceBySimpleName(object obj, string simpleName)
+        {
+            try
+            {
+                var asm = obj.GetType().Assembly;
+                foreach (var t in asm.GetTypes())
+                {
+                    if (t.Name != simpleName) continue;
+                    var svc = TryGetService(obj, t.FullName);
+                    if (svc != null) return svc;
+                }
+                return null;
+            }
+            catch { return null; }
+        }
     }
 
     internal sealed partial class WorkerHost
@@ -320,7 +338,7 @@ namespace TiaMcp.Worker
         internal static readonly string[] AllowlistedMethodMembers =
         {
             "CreateWithItem", "PlugNew", "Delete", "Create", "CreateIoSystem",
-            "ConnectToIoSystem", "ConnectToSubnet", "CreateFromFile",
+            "ConnectToIoSystem", "ConnectToSubnet", "Connect", "CreateFromFile",
             "GenerateBlocksFromSource", "Export", "Import", "Instantiate",
             "CreateInstance"
         };
@@ -334,7 +352,7 @@ namespace TiaMcp.Worker
         {
             "create_device", "plug_module", "delete_item", "create_subnet",
             "connect_node", "create_io_system", "connect_io",
-            "create_technology_object", "delete_technology_object",
+            "create_technology_object", "delete_technology_object", "connect_technology_object_drive",
             "instantiate_library", "import", "export"
         };
 
@@ -358,6 +376,8 @@ namespace TiaMcp.Worker
             public JArray EffectiveTargetPath;
             public string ServiceTypeName;
             public object TargetObjectRef; // only when no stable path exists (searched TO group etc.)
+            public List<object> ArgumentObjectRefs = new List<object>(); // $objectRef argument targets
+            public object PostApplyNodeRef; // connect_node: node for Address/SubnetMask after apply
             public JToken Value;
             public JArray Arguments;
             public JObject Params;
@@ -1217,14 +1237,14 @@ namespace TiaMcp.Worker
                 foreach (var prop in obj.Properties())
                 {
                     if (prop.Name.StartsWith("$") && prop.Name != "$objectPath" && prop.Name != "$file" &&
-                        prop.Name != "$enum" && prop.Name != "$enumAuto")
+                        prop.Name != "$enum" && prop.Name != "$enumAuto" && prop.Name != "$objectRef")
                         throw WorkerException.Validation("unsupported argument directive: " + prop.Name);
                 }
             }
         }
 
         /// <summary>Pick the single allowlisted overload whose parameters all convert from the JSON arguments.</summary>
-        private MethodInfo SelectMethod(Session s, object target, string member, JArray arguments)
+        private MethodInfo SelectMethod(Session s, object target, string member, JArray arguments, PlanRecord plan = null)
         {
             var candidates = Reflect.FindMethods(target, member)
                 .Where(m => Reflect.IsSiemensType(m.DeclaringType))
@@ -1250,7 +1270,7 @@ namespace TiaMcp.Worker
             {
                 try
                 {
-                    ConvertArguments(s, arguments, candidate);
+                    ConvertArguments(s, arguments, candidate, plan);
                     convertible.Add(candidate);
                 }
                 catch (WorkerException wex) { lastError = wex.Message; }
@@ -1266,16 +1286,16 @@ namespace TiaMcp.Worker
             return convertible[0];
         }
 
-        private object[] ConvertArguments(Session s, JArray arguments, MethodInfo method)
+        private object[] ConvertArguments(Session s, JArray arguments, MethodInfo method, PlanRecord plan = null)
         {
             var ps = method.GetParameters();
             var values = new object[ps.Length];
             for (int i = 0; i < ps.Length; i++)
-                values[i] = ConvertValue(s, arguments[i], ps[i].ParameterType, method.Name + " arg " + i);
+                values[i] = ConvertValue(s, arguments[i], ps[i].ParameterType, method.Name + " arg " + i, plan);
             return values;
         }
 
-        private object ConvertValue(Session s, JToken token, Type targetType, string what)
+        private object ConvertValue(Session s, JToken token, Type targetType, string what, PlanRecord plan = null)
         {
             if (token == null || token.Type == JTokenType.Null)
             {
@@ -1284,6 +1304,17 @@ namespace TiaMcp.Worker
                 return null;
             }
             var obj = token as JObject;
+            if (obj != null && obj["$objectRef"] != null)
+            {
+                int idx = (int)obj["$objectRef"];
+                if (plan == null || idx < 0 || idx >= plan.ArgumentObjectRefs.Count)
+                    throw WorkerException.Validation(what + ": $objectRef index out of range");
+                var refObj = plan.ArgumentObjectRefs[idx];
+                if (!targetType.IsInstanceOfType(refObj))
+                    throw WorkerException.Validation(what + ": $objectRef is " + Reflect.TypeNameOf(refObj) +
+                        ", not assignable to " + targetType.FullName);
+                return refObj;
+            }
             if (obj != null && obj["$objectPath"] != null)
             {
                 var segments = ValidatePath(obj["$objectPath"], true);
@@ -1356,6 +1387,51 @@ namespace TiaMcp.Worker
                     throw WorkerException.Validation(what + " number conversion failed: " + ex.Message);
                 }
             }
+            if (targetType == typeof(Version))
+            {
+                if (token.Type != JTokenType.String)
+                    throw WorkerException.Validation(what + " must be a version string for System.Version");
+                string vtext = ((string)token).Trim();
+                if (vtext.Length > 1 && (vtext[0] == 'V' || vtext[0] == 'v')) vtext = vtext.Substring(1);
+                try { return Version.Parse(vtext); }
+                catch (Exception ex)
+                {
+                    throw WorkerException.Validation(what + " version parse failed: " + ex.Message);
+                }
+            }
+            if (token.Type == JTokenType.String && Reflect.IsSiemensType(targetType))
+            {
+                string text = (string)token;
+                var ctor = targetType.GetConstructor(new[] { typeof(string) });
+                if (ctor != null)
+                {
+                    try { return ctor.Invoke(new object[] { text }); }
+                    catch (Exception ex)
+                    {
+                        throw WorkerException.Validation(what + " ctor(string) failed for " +
+                            targetType.Name + ": " + (ex.InnerException ?? ex).Message);
+                    }
+                }
+                var parse = targetType.GetMethods(BindingFlags.Public | BindingFlags.Static)
+                    .FirstOrDefault(m => m.Name == "Parse" && m.GetParameters().Length == 1 &&
+                                         m.GetParameters()[0].ParameterType == typeof(string));
+                if (parse != null)
+                {
+                    try { return parse.Invoke(null, new object[] { text }); }
+                    catch (Exception ex)
+                    {
+                        throw WorkerException.Validation(what + " Parse(string) failed for " +
+                            targetType.Name + ": " + (ex.InnerException ?? ex).Message);
+                    }
+                }
+                // Version-like third argument: strip leading V and retry ctor/Parse.
+                if (text.Length > 1 && (text[0] == 'V' || text[0] == 'v'))
+                {
+                    string stripped = text.Substring(1);
+                    if (ctor != null) return ctor.Invoke(new object[] { stripped });
+                    if (parse != null) return parse.Invoke(null, new object[] { stripped });
+                }
+            }
             throw WorkerException.Unsupported(
                 what + ": cannot construct parameter of type " + targetType.FullName +
                 " from JSON (only scalars, $objectPath, $file and Siemens $enum are supported; no arbitrary type construction)");
@@ -1392,7 +1468,7 @@ namespace TiaMcp.Worker
             {
                 plan.Domain = action == "create_device" || action == "plug_module" || action == "delete_item" ? "hardware"
                     : action == "create_subnet" || action == "connect_node" || action == "create_io_system" || action == "connect_io" ? "network"
-                    : action == "create_technology_object" || action == "delete_technology_object" ? "technology"
+                    : action == "create_technology_object" || action == "delete_technology_object" || action == "connect_technology_object_drive" ? "technology"
                     : action == "instantiate_library" ? "library"
                     : action == "import" || action == "export" ? "import_export" : "plc";
             }
@@ -1432,7 +1508,66 @@ namespace TiaMcp.Worker
                     if (position < 0 || position > 10000)
                         throw WorkerException.Validation("positionNumber (0-10000) is required for plug_module");
                     CheckCreateNameNotSafety(name, action);
-                    segments = ValidatePath(p["targetPath"], true);
+                    segments = ProjectSegments();
+                    string plugDevice = Guard.GetString(prm, "device", false);
+                    if (!string.IsNullOrWhiteSpace(plugDevice))
+                    {
+                        string parentContains = Guard.GetString(prm, "parentItemContains", false);
+                        var rack = string.IsNullOrWhiteSpace(parentContains)
+                            ? FindRackItem(s, plugDevice)
+                            : FindDeviceItem(s, plugDevice, parentContains);
+                        if (rack == null && !string.IsNullOrWhiteSpace(parentContains))
+                            throw WorkerException.NotFound("no DeviceItem containing '" + parentContains +
+                                "' on device '" + plugDevice + "'; items: " + DescribeDeviceItems(s, plugDevice));
+                        if (rack == null)
+                            throw WorkerException.NotFound("no rack DeviceItem found on device '" + plugDevice + "' for plug_module");
+                        plan.TargetObjectRef = rack;
+                        plan.Warnings.Add("plug_module target resolved to rack item '" + Reflect.NameOf(rack) +
+                                          "' on device '" + plugDevice + "' (in-memory reference; apply in this session)");
+                        try
+                        {
+                            var canPlug = rack.GetType().GetMethods()
+                                .FirstOrDefault(m => m.Name == "CanPlugNew" && m.GetParameters().Length == 3);
+                            if (canPlug == null)
+                            {
+                                plan.Warnings.Add("CanPlugNew not available on target item");
+                            }
+                            else
+                            {
+                                var probes = new List<string>();
+                                for (int probePos = 0; probePos <= 5; probePos++)
+                                {
+                                    try { probes.Add(probePos + "=" + canPlug.Invoke(rack, new object[] { typeId, name, probePos })); }
+                                    catch (Exception ex) { probes.Add(probePos + "=ERR:" + Guard.Truncate(UnwrapMessage(ex), 80)); }
+                                }
+                                plan.Warnings.Add("CanPlugNew(" + typeId + ", " + name + ", pos) on '" +
+                                                  Reflect.NameOf(rack) + "': " + string.Join(", ", probes.ToArray()));
+                            }
+                            var children = new List<string>();
+                            var childItems = Reflect.TryGetProperty(rack, "DeviceItems") as System.Collections.IEnumerable;
+                            if (childItems != null)
+                                foreach (object child in childItems)
+                                {
+                                    string cpos = "";
+                                    try { cpos = " pos=" + Reflect.TryGetProperty(child, "PositionNumber"); } catch { }
+                                    var ctid = Reflect.TryGetDynamicAttribute(child, "TypeIdentifier");
+                                    children.Add("'" + Reflect.NameOf(child) + "'" + cpos +
+                                                 (ctid == null ? "" : " typeId=" + Guard.Truncate(ctid.ToString(), 160)));
+                                    if (children.Count >= 20) break;
+                                }
+                            plan.Warnings.Add("existing children of '" + Reflect.NameOf(rack) + "': " +
+                                              (children.Count == 0 ? "<none>" : string.Join("; ", children.ToArray())));
+                        }
+                        catch (Exception ex)
+                        {
+                            plan.Warnings.Add("CanPlugNew check failed: " + UnwrapMessage(ex));
+                        }
+                        plan.Warnings.Add("device items: " + DescribeDeviceItems(s, plugDevice));
+                    }
+                    else
+                    {
+                        segments = ValidatePath(p["targetPath"], true);
+                    }
                     plan.Member = "PlugNew";
                     plan.Arguments = new JArray(typeId, name, position);
                     break;
@@ -1452,38 +1587,94 @@ namespace TiaMcp.Worker
                     segments = p["targetPath"] != null
                         ? ValidatePath(p["targetPath"], true)
                         : ValidatePath(new JArray("Project", "Subnets"), true);
+                    string subnetType = Guard.GetString(prm, "subnetType", false);
+                    if (string.IsNullOrWhiteSpace(subnetType)) subnetType = "System:Subnet.Ethernet";
                     plan.Member = "Create";
-                    plan.Arguments = new JArray(name);
+                    plan.Arguments = new JArray(subnetType, name);
                     break;
                 }
                 case "connect_node":
                 {
-                    if (prm["subnetPath"] == null)
-                        throw WorkerException.Validation("params.subnetPath (object path array) is required for connect_node");
-                    ValidatePath(prm["subnetPath"], true);
-                    segments = ValidatePath(p["targetPath"], true);
+                    segments = ProjectSegments();
                     plan.Member = "ConnectToSubnet";
-                    plan.Arguments = new JArray(ObjectRef(prm["subnetPath"]));
+                    string nodeDevice = Guard.GetString(prm, "device", false);
+                    object subnet = ResolveSubnet(s, prm);
+                    if (subnet == null)
+                        throw WorkerException.NotFound("subnet not found for connect_node (params.subnet/subnetPath)");
+                    plan.ArgumentObjectRefs.Add(subnet);
+                    plan.Arguments = new JArray(new JObject { ["$objectRef"] = 0 });
+                    if (!string.IsNullOrWhiteSpace(nodeDevice))
+                    {
+                        var node = FindFirstNode(s, nodeDevice);
+                        if (node == null)
+                            throw WorkerException.NotFound("no NetworkInterface node found on device '" + nodeDevice + "'");
+                        plan.TargetObjectRef = node;
+                        plan.PostApplyNodeRef = node;
+                        plan.Warnings.Add("connect_node target resolved to node '" + Reflect.NameOf(node) +
+                                          "' on device '" + nodeDevice + "' (in-memory reference; apply in this session)");
+                    }
+                    else
+                    {
+                        segments = ValidatePath(p["targetPath"], true);
+                    }
                     break;
                 }
                 case "create_io_system":
                 {
                     string name = reqName("name");
-                    segments = ValidatePath(p["targetPath"], true);
-                    plan.ServiceTypeName = "Siemens.Engineering.HW.Features.IoController";
+                    segments = ProjectSegments();
                     plan.Member = "CreateIoSystem";
                     plan.Arguments = new JArray(name);
+                    string controller = Guard.GetString(prm, "controller", false);
+                    if (string.IsNullOrWhiteSpace(controller)) controller = Guard.GetString(prm, "device", false);
+                    if (!string.IsNullOrWhiteSpace(controller))
+                    {
+                        string ioDiag;
+                        var svc = FindInterfaceService(s, controller,
+                            "Siemens.Engineering.HW.Features.IoController", out ioDiag);
+                        if (svc == null)
+                            throw WorkerException.Unsupported(
+                                "no IoController service found on device '" + controller + "'; tried: " + ioDiag,
+                                new JObject { ["gap"] = "io-controller-not-found", ["device"] = controller, ["tried"] = ioDiag });
+                        plan.TargetObjectRef = svc;
+                        plan.Warnings.Add("create_io_system target resolved to IoController service on device '" +
+                                          controller + "' (in-memory reference; apply in this session)");
+                    }
+                    else
+                    {
+                        segments = ValidatePath(p["targetPath"], true);
+                        plan.ServiceTypeName = "Siemens.Engineering.HW.Features.IoController";
+                    }
                     break;
                 }
                 case "connect_io":
                 {
-                    if (prm["ioSystemPath"] == null)
-                        throw WorkerException.Validation("params.ioSystemPath (object path array) is required for connect_io");
-                    ValidatePath(prm["ioSystemPath"], true);
-                    segments = ValidatePath(p["targetPath"], true);
-                    plan.ServiceTypeName = "Siemens.Engineering.HW.Features.IoConnector";
+                    segments = ProjectSegments();
                     plan.Member = "ConnectToIoSystem";
-                    plan.Arguments = new JArray(ObjectRef(prm["ioSystemPath"]));
+                    var ioSystem = ResolveIoSystem(s, prm);
+                    if (ioSystem == null)
+                        throw WorkerException.NotFound("IO system not found for connect_io (params.ioSystem/ioSystemPath); create it first");
+                    plan.ArgumentObjectRefs.Add(ioSystem);
+                    plan.Arguments = new JArray(new JObject { ["$objectRef"] = 0 });
+                    string ioDevice = Guard.GetString(prm, "device", false);
+                    if (!string.IsNullOrWhiteSpace(ioDevice))
+                    {
+                        string ioDiag;
+                        var svc = FindInterfaceService(s, ioDevice,
+                            "Siemens.Engineering.HW.Features.IoConnector", out ioDiag);
+                        if (svc == null)
+                            throw WorkerException.Unsupported(
+                                "no IoConnector service found on device '" + ioDevice + "'; tried: " + ioDiag,
+                                new JObject { ["gap"] = "io-connector-not-found", ["device"] = ioDevice, ["tried"] = ioDiag });
+                        plan.TargetObjectRef = svc;
+                        plan.Warnings.Add("connect_io target resolved to IoConnector service on device '" +
+                                          ioDevice + "' (in-memory reference; apply in this session)");
+                    }
+                    else
+                    {
+                        segments = ValidatePath(p["targetPath"], true);
+                        plan.ServiceTypeName = "Siemens.Engineering.HW.Features.IoConnector";
+                    }
                     break;
                 }
                 case "create_technology_object":
@@ -1494,7 +1685,9 @@ namespace TiaMcp.Worker
                     CheckCreateNameNotSafety(name, action);
                     plan.Member = "Create";
                     plan.Arguments = new JArray(name, type, version);
-                    if (p["targetPath"] != null)
+                    var toPath = p["targetPath"] as JArray;
+                    bool explicitToPath = toPath != null && toPath.Count > 1;
+                    if (explicitToPath)
                     {
                         segments = ValidatePath(p["targetPath"], true);
                     }
@@ -1506,12 +1699,13 @@ namespace TiaMcp.Worker
                         // Create(name, type, version). No member is invented;
                         // absence is a structured gap.
                         var plc = ResolvePlc(s, prm);
-                        var found = FindTechnologyObjectComposition(plc);
+                        JObject toDiag;
+                        var found = FindTechnologyObjectComposition(plc, out toDiag);
                         if (found == null)
                             throw WorkerException.Unsupported(
                                 "no TechnologicalInstanceDB composition with Create(name,type,version) was found on PLC " +
-                                plc.Name + " via reflection (structured gap; pass targetPath explicitly if you know it)",
-                                new JObject { ["gap"] = "technology-object-composition-not-found", ["plc"] = plc.Name });
+                                plc.Name + " via reflection; diagnostics: " + toDiag.ToString(Newtonsoft.Json.Formatting.None),
+                                new JObject { ["gap"] = "technology-object-composition-not-found", ["plc"] = plc.Name, ["diagnostics"] = toDiag });
                         plan.TargetObjectRef = found;
                         segments = new List<Segment>
                         {
@@ -1519,6 +1713,54 @@ namespace TiaMcp.Worker
                         };
                         plan.Warnings.Add("technology-object composition was located by reflection search on PLC " + plc.Name +
                                           " (" + Reflect.TypeNameOf(found) + "); the plan holds an in-memory reference, so apply must happen in this worker session");
+                    }
+                    break;
+                }
+                case "connect_technology_object_drive":
+                {
+                    // Connect TO actor interface to a GSD telegram submodule
+                    // DeviceItem (Siemens V20 Openness "Connecting drives":
+                    // axis.GetService<AxisHardwareConnectionProvider>()
+                    //     .ActorInterface.Connect(deviceItem); sensor interface
+                    // in the telegram is connected automatically).
+                    string axisName = reqName("axis");
+                    string driveDevice = Guard.GetString(prm, "device", true);
+                    string telegram = Guard.GetString(prm, "telegram", false);
+                    if (string.IsNullOrWhiteSpace(telegram)) telegram = "102";
+                    segments = ProjectSegments();
+                    var plc = ResolvePlc(s, prm);
+                    var to = FindTechnologyObject(s, plc, axisName);
+                    if (to == null)
+                        throw WorkerException.NotFound("technology object '" + axisName + "' not found on PLC " + plc.Name);
+                    var provider = Reflect.TryGetServiceBySimpleName(to, "AxisHardwareConnectionProvider");
+                    if (provider == null)
+                        throw WorkerException.Unsupported(
+                            "AxisHardwareConnectionProvider service not exposed by TO '" + axisName + "' (" +
+                            Reflect.TypeNameOf(to) + ")",
+                            new JObject { ["gap"] = "axis-hardware-connection-provider-not-found", ["axis"] = axisName });
+                    var actor = Reflect.TryGetProperty(provider, "ActorInterface");
+                    if (actor == null)
+                        throw WorkerException.Unsupported("ActorInterface not found on AxisHardwareConnectionProvider for '" + axisName + "'",
+                            new JObject { ["gap"] = "actor-interface-not-found", ["axis"] = axisName });
+                    var module = FindTelegramItem(s, driveDevice, telegram);
+                    if (module == null)
+                        throw WorkerException.Unsupported(
+                            "no telegram " + telegram + " submodule DeviceItem on device '" + driveDevice +
+                            "'; plug the telegram submodule first. Device items: " + DescribeDeviceItems(s, driveDevice),
+                            new JObject { ["gap"] = "telegram-submodule-not-found", ["device"] = driveDevice, ["telegram"] = telegram });
+                    plan.TargetObjectRef = actor;
+                    plan.Member = "Connect";
+                    plan.ArgumentObjectRefs.Add(module);
+                    plan.Arguments = new JArray(new JObject { ["$objectRef"] = 0 });
+                    plan.Warnings.Add("connect_technology_object_drive: TO '" + axisName + "' ActorInterface.Connect(telegram " +
+                                      telegram + " item '" + Reflect.NameOf(module) + "' on device '" + driveDevice +
+                                      "'); sensor interface in telegram connects automatically (in-memory refs; apply in this session)");
+                    foreach (string attr in new[] { "Actor.Type", "_Actor.Interface.ProfiDriveIn", "_Actor.Interface.ProfiDriveOut",
+                                                    "Actor.Interface.AddressIn.OFFSET", "Actor.Interface.AddressOut.OFFSET" })
+                    {
+                        var v = Reflect.TryGetDynamicAttribute(to, attr);
+                        plan.Warnings.Add("TO attribute probe " + axisName + "." + attr + " = " +
+                                          (v == null ? "<null/unavailable>" : Guard.Truncate(v.ToString(), 200)));
                     }
                     break;
                 }
@@ -1548,7 +1790,25 @@ namespace TiaMcp.Worker
                             "import file is " + fi.Length + " bytes, exceeding the " + _policy.MaxInputBytes +
                             " byte input limit (TIA_MCP_MAX_INPUT_KB)");
                     ScanImportFileForSafety(path);
-                    segments = ValidatePath(p["targetPath"], true);
+                    segments = ProjectSegments();
+                    string importKind = Guard.GetString(prm, "kind", false);
+                    if (string.Equals(importKind, "block", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var plc = ResolvePlc(s, prm);
+                        var blocks = Reflect.TryGetProperty(
+                            Reflect.TryGetProperty(plc, "BlockGroup"), "Blocks");
+                        if (blocks == null)
+                            throw WorkerException.Unsupported(
+                                "PlcSoftware.BlockGroup.Blocks not found on PLC " + plc.Name,
+                                new JObject { ["gap"] = "block-group-not-found", ["plc"] = plc.Name });
+                        plan.TargetObjectRef = blocks;
+                        plan.Warnings.Add("block import target resolved to PlcSoftware.BlockGroup.Blocks on PLC " +
+                                          plc.Name + " (in-memory reference; apply in this session)");
+                    }
+                    else
+                    {
+                        segments = ValidatePath(p["targetPath"], true);
+                    }
                     plan.Member = "Import";
                     plan.Arguments = new JArray(new JObject { ["$file"] = path });
                     plan.Warnings.Add("import overwrite behavior depends on the target Import overload; existing objects may be replaced. Back up first if recovery matters.");
@@ -1636,7 +1896,7 @@ namespace TiaMcp.Worker
                     });
             }
 
-            var method = SelectMethod(s, target, plan.Member, plan.Arguments);
+            var method = SelectMethod(s, target, plan.Member, plan.Arguments, plan);
             plan.Risk = action == "export" && !plan.ExportExistedBefore ? "R1" : "R2";
             plan.RequiresConfirmation = plan.Risk == "R2";
             plan.Snapshot = SnapshotOf(target, segments, null);
@@ -1696,37 +1956,356 @@ namespace TiaMcp.Worker
                     "import file contains safety markers; safety import is hard-denied and must be done manually in TIA Portal");
         }
 
-        private object FindTechnologyObjectComposition(object plc)
+
+        private static List<Segment> ProjectSegments()
         {
-            // Breadth-limited search over Technological* members, two levels.
+            return new List<Segment> { new Segment { Raw = "Project", Name = "Project" } };
+        }
+
+        private static Device FindDevice(Session s, string name)
+        {
+            foreach (Device d in s.Project.Devices)
+                if (string.Equals(d.Name, name, StringComparison.OrdinalIgnoreCase)) return d;
+            return null;
+        }
+
+        private object FindDeviceItem(Session s, string deviceName, string nameContains)
+        {
+            var device = FindDevice(s, deviceName);
+            if (device == null) return null;
+            foreach (DeviceItem item in AllDeviceItems(device.DeviceItems))
+                if ((item.Name ?? "").IndexOf(nameContains, StringComparison.OrdinalIgnoreCase) >= 0)
+                    return item;
+            return null;
+        }
+
+        private string DescribeDeviceItems(Session s, string deviceName)
+        {
+            var device = FindDevice(s, deviceName);
+            if (device == null) return "<device not found>";
+            var parts = new List<string>();
+            foreach (DeviceItem item in AllDeviceItems(device.DeviceItems))
+            {
+                string pos = "";
+                try { pos = " pos=" + item.PositionNumber; } catch { }
+                string typeId = "";
+                var tid = Reflect.TryGetDynamicAttribute(item, "TypeIdentifier");
+                if (tid != null) typeId = " typeId=" + Guard.Truncate(tid.ToString(), 160);
+                parts.Add("'" + (item.Name ?? "?") + "'" + pos + typeId);
+                if (parts.Count >= 40) break;
+            }
+            return string.Join("; ", parts.ToArray());
+        }
+
+        private object FindTelegramItem(Session s, string deviceName, string telegram)
+        {
+            var device = FindDevice(s, deviceName);
+            if (device == null) return null;
+            object fallback = null;
+            foreach (DeviceItem item in AllDeviceItems(device.DeviceItems))
+            {
+                string n = item.Name ?? "";
+                var tid = Reflect.TryGetDynamicAttribute(item, "TypeIdentifier");
+                string t = tid == null ? "" : tid.ToString();
+                bool nameHit = n.IndexOf("telegram", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                               n.IndexOf(telegram, StringComparison.Ordinal) >= 0;
+                bool typeHit = t.IndexOf(telegram, StringComparison.Ordinal) >= 0 &&
+                               (t.IndexOf("telegram", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                t.IndexOf("/SM/", StringComparison.Ordinal) >= 0);
+                if (nameHit || typeHit) return item;
+                if (fallback == null && n.IndexOf("telegram", StringComparison.OrdinalIgnoreCase) >= 0)
+                    fallback = item;
+            }
+            return fallback;
+        }
+
+        private object FindTechnologyObject(Session s, PlcSoftware plc, string axisName)
+        {
+            var group = Reflect.TryGetProperty(plc, "TechnologicalObjectGroup");
+            var objects = Reflect.TryGetProperty(group, "TechnologicalObjects");
+            if (objects != null)
+            {
+                var find = Reflect.FindMethod(objects, "Find", 1);
+                if (find != null)
+                {
+                    try
+                    {
+                        var hit = find.Invoke(objects, new object[] { axisName });
+                        if (hit != null) return hit;
+                    }
+                    catch { }
+                }
+                if (Reflect.IsEnumerable(objects))
+                    foreach (var to in Reflect.Enumerate(objects, 200))
+                        if (string.Equals(Reflect.NameOf(to), axisName, StringComparison.OrdinalIgnoreCase))
+                            return to;
+            }
+            return null;
+        }
+
+        private object FindRackItem(Session s, string deviceName)
+        {
+            var device = FindDevice(s, deviceName);
+            if (device == null) return null;
+            DeviceItem first = null;
+            foreach (DeviceItem item in device.DeviceItems)
+            {
+                if (first == null) first = item;
+                string n = item.Name ?? "";
+                if (n.IndexOf("导轨", StringComparison.Ordinal) >= 0 ||
+                    n.IndexOf("Rack", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    n.IndexOf("机架", StringComparison.Ordinal) >= 0)
+                    return item;
+            }
+            return first;
+        }
+
+        private object FindNetworkInterface(Session s, string deviceName)
+        {
+            var device = FindDevice(s, deviceName);
+            if (device == null) return null;
+            foreach (DeviceItem item in AllDeviceItems(device.DeviceItems))
+            {
+                var iface = Reflect.TryGetService(item,
+                    "Siemens.Engineering.HW.Features.NetworkInterface");
+                if (iface != null) return iface;
+            }
+            return null;
+        }
+
+        private object FindFirstNode(Session s, string deviceName)
+        {
+            var device = FindDevice(s, deviceName);
+            if (device == null) return null;
+            foreach (DeviceItem item in AllDeviceItems(device.DeviceItems))
+            {
+                var iface = Reflect.TryGetService(item,
+                    "Siemens.Engineering.HW.Features.NetworkInterface");
+                if (iface == null) continue;
+                var nodes = Reflect.TryGetProperty(iface, "Nodes");
+                if (nodes != null && Reflect.IsEnumerable(nodes))
+                {
+                    var list = Reflect.Enumerate(nodes, 10);
+                    if (list.Count > 0) return list[0];
+                }
+            }
+            return null;
+        }
+
+        private object FindInterfaceService(Session s, string deviceName, string serviceTypeName)
+        {
+            string diag;
+            return FindInterfaceService(s, deviceName, serviceTypeName, out diag);
+        }
+
+        private object FindInterfaceService(Session s, string deviceName, string serviceTypeName, out string diag)
+        {
+            var tried = new List<string>();
+            diag = "";
+            var device = FindDevice(s, deviceName);
+            if (device == null) { diag = "device not found"; return null; }
+            string methodName = serviceTypeName.EndsWith("IoController") ? "CreateIoSystem" : "ConnectToIoSystem";
+            string shortName = serviceTypeName.Substring(serviceTypeName.LastIndexOf('.') + 1);
+            foreach (DeviceItem item in AllDeviceItems(device.DeviceItems))
+            {
+                var candidates = new List<KeyValuePair<string, object>>();
+                candidates.Add(new KeyValuePair<string, object>("item", item));
+                var iface = Reflect.TryGetService(item,
+                    "Siemens.Engineering.HW.Features.NetworkInterface");
+                if (iface != null) candidates.Add(new KeyValuePair<string, object>("iface", iface));
+                foreach (var owner in new[] { item, iface })
+                {
+                    if (owner == null) continue;
+                    foreach (string collName in new[] { "IoControllers", "IoConnectors", "Nodes" })
+                    {
+                        var coll = Reflect.TryGetProperty(owner, collName);
+                        if (coll != null && Reflect.IsEnumerable(coll))
+                            foreach (var entry in Reflect.Enumerate(coll, 20))
+                                candidates.Add(new KeyValuePair<string, object>(collName, entry));
+                    }
+                }
+                tried.Add((item.Name ?? "?") + ":" + Reflect.TypeNameOf(item) +
+                          (iface == null ? " (no NetworkInterface)" : " iface=" + Reflect.TypeNameOf(iface)) +
+                          " candidates=" + candidates.Count);
+                foreach (var cand in candidates)
+                {
+                    if (cand.Value == null) continue;
+                    var svc = Reflect.TryGetService(cand.Value, serviceTypeName);
+                    if (svc != null) { diag = string.Join("; ", tried.ToArray()); return svc; }
+                    string tn = Reflect.TypeNameOf(cand.Value) ?? "";
+                    if (tn.EndsWith("." + shortName) &&
+                        Reflect.FindMethods(cand.Value, methodName).Count > 0)
+                    { diag = string.Join("; ", tried.ToArray()); return cand.Value; }
+                    if (Reflect.FindMethods(cand.Value, methodName)
+                            .Any(m => Reflect.IsSiemensType(m.DeclaringType)))
+                    { diag = string.Join("; ", tried.ToArray()); return cand.Value; }
+                }
+            }
+            diag = string.Join("; ", tried.ToArray());
+            return null;
+        }
+
+        private object ResolveSubnet(Session s, JObject prm)
+        {
+            string name = Guard.GetString(prm, "subnet", false);
+            var subnets = Reflect.TryGetProperty(s.Project, "Subnets");
+            if (subnets != null && Reflect.IsEnumerable(subnets))
+            {
+                foreach (var subnet in Reflect.Enumerate(subnets, 200))
+                {
+                    if (string.IsNullOrWhiteSpace(name) ||
+                        string.Equals(Reflect.NameOf(subnet), name, StringComparison.OrdinalIgnoreCase))
+                        return subnet;
+                }
+            }
+            if (prm["subnetPath"] != null)
+            {
+                try { return ResolvePath(s, ValidatePath(prm["subnetPath"], true)); }
+                catch { return null; }
+            }
+            return null;
+        }
+
+        private object ResolveIoSystem(Session s, JObject prm)
+        {
+            string name = Guard.GetString(prm, "ioSystem", false);
+            var subnets = Reflect.TryGetProperty(s.Project, "Subnets");
+            if (subnets != null && Reflect.IsEnumerable(subnets))
+            {
+                foreach (var subnet in Reflect.Enumerate(subnets, 200))
+                {
+                    var systems = Reflect.TryGetProperty(subnet, "IoSystems");
+                    if (systems == null || !Reflect.IsEnumerable(systems)) continue;
+                    foreach (var sys in Reflect.Enumerate(systems, 200))
+                    {
+                        if (string.IsNullOrWhiteSpace(name) ||
+                            string.Equals(Reflect.NameOf(sys), name, StringComparison.OrdinalIgnoreCase))
+                            return sys;
+                    }
+                }
+            }
+            if (prm["ioSystemPath"] != null)
+            {
+                try { return ResolvePath(s, ValidatePath(prm["ioSystemPath"], true)); }
+                catch { return null; }
+            }
+            return null;
+        }
+
+        private static bool IsToCreateMethod(MethodInfo m)
+        {
+            if (!Reflect.IsSiemensType(m.DeclaringType)) return false;
+            var ps = m.GetParameters();
+            if (ps.Length != 3) return false;
+            if (ps[0].ParameterType != typeof(string) || ps[1].ParameterType != typeof(string)) return false;
+            var t = ps[2].ParameterType;
+            return t == typeof(string) || t.IsEnum || t.IsPrimitive ||
+                   t.GetConstructor(new[] { typeof(string) }) != null ||
+                   t.GetMethods(BindingFlags.Public | BindingFlags.Static)
+                       .Any(x => x.Name == "Parse" && x.GetParameters().Length == 1 &&
+                                 x.GetParameters()[0].ParameterType == typeof(string));
+        }
+
+        private static bool HasToCreate(object obj)
+        {
+            return obj != null && Reflect.FindMethods(obj, "Create").Any(IsToCreateMethod);
+        }
+
+        private object FindTechnologyObjectComposition(object plc, out JObject diag)
+        {
+            diag = new JObject();
+            var attempts = new JArray();
+            diag["plcType"] = Reflect.TypeNameOf(plc);
+            var propNames = new JArray();
+            var techProps = new JObject();
+            foreach (var prop in plc.GetType().GetProperties(BindingFlags.Public | BindingFlags.Instance))
+            {
+                if (prop.GetIndexParameters().Length > 0) continue;
+                propNames.Add(prop.Name + ":" + prop.PropertyType.Name);
+                if (prop.Name.IndexOf("Technolog", StringComparison.OrdinalIgnoreCase) >= 0 && prop.CanRead)
+                {
+                    try
+                    {
+                        object v = prop.GetValue(plc, null);
+                        techProps[prop.Name] = v == null ? "null" : Reflect.TypeNameOf(v) +
+                            " create3=" + Reflect.FindMethods(v, "Create")
+                                .Select(m => m.GetParameters().Length.ToString()).ToArray().Length;
+                    }
+                    catch (Exception ex)
+                    {
+                        var inner = ex.InnerException ?? ex;
+                        techProps[prop.Name] = "EXCEPTION " + inner.GetType().Name + ": " + inner.Message;
+                    }
+                }
+            }
+            diag["plcProperties"] = propNames;
+            diag["technologicalProperties"] = techProps;
+
+            var directCandidates = new List<KeyValuePair<string, object>>();
+            var group = Reflect.TryGetProperty(plc, "TechnologicalObjectGroup");
+            directCandidates.Add(new KeyValuePair<string, object>("TechnologicalObjectGroup.TechnologicalObjects",
+                Reflect.TryGetProperty(group, "TechnologicalObjects")));
+            directCandidates.Add(new KeyValuePair<string, object>("TechnologicalObjects",
+                Reflect.TryGetProperty(plc, "TechnologicalObjects")));
+            directCandidates.Add(new KeyValuePair<string, object>("TechnologicalObjectGroup", group));
+            foreach (var cand in directCandidates)
+            {
+                attempts.Add(cand.Key + "=" + (cand.Value == null ? "null" : Reflect.TypeNameOf(cand.Value)));
+                if (HasToCreate(cand.Value)) { diag["attempts"] = attempts; return cand.Value; }
+            }
+
+            // GetService<T> for assembly types whose name contains Technolog.
+            try
+            {
+                Type[] types;
+                try { types = plc.GetType().Assembly.GetTypes(); }
+                catch (ReflectionTypeLoadException rtle) { types = rtle.Types.Where(t => t != null).ToArray(); }
+                foreach (var t in types.Where(t => t != null &&
+                             t.Name.IndexOf("Technolog", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                             !t.Name.Contains("Factory") && (!t.IsAbstract || t.IsInterface)))
+                {
+                    var svc = Reflect.TryGetService(plc, t.FullName);
+                    if (svc == null) continue;
+                    attempts.Add("GetService<" + t.Name + ">=" + Reflect.TypeNameOf(svc));
+                    if (HasToCreate(svc)) { diag["attempts"] = attempts; return svc; }
+                    var nested = Reflect.TryGetProperty(svc, "TechnologicalObjects");
+                    if (HasToCreate(nested)) { diag["attempts"] = attempts; return nested; }
+                }
+            }
+            catch (Exception ex) { attempts.Add("GetService scan EXCEPTION " + ex.GetType().Name + ": " + ex.Message); }
+
+            // BFS depth 3 over all properties, avoiding scalars/strings/large collections.
             var queue = new Queue<KeyValuePair<object, int>>();
             queue.Enqueue(new KeyValuePair<object, int>(plc, 0));
             var visited = new HashSet<object>();
-            while (queue.Count > 0)
+            int visitedCount = 0;
+            while (queue.Count > 0 && visitedCount < 300)
             {
                 var entry = queue.Dequeue();
                 var obj = entry.Key;
                 int depth = entry.Value;
                 if (obj == null || !visited.Add(obj)) continue;
-                var create = Reflect.FindMethods(obj, "Create")
-                    .Where(m => Reflect.IsSiemensType(m.DeclaringType))
-                    .Where(m => m.GetParameters().Length == 3 &&
-                                m.GetParameters().All(p => p.ParameterType == typeof(string)))
-                    .ToList();
+                visitedCount++;
                 string typeName = Reflect.TypeNameOf(obj) ?? "";
-                if (depth > 0 && create.Count > 0 &&
+                if (depth > 0 && HasToCreate(obj) &&
                     typeName.IndexOf("Technolog", StringComparison.OrdinalIgnoreCase) >= 0)
-                    return obj;
-                if (depth >= 2) continue;
+                { diag["attempts"] = attempts; diag["bfsVisited"] = visitedCount; return obj; }
+                if (depth >= 3) continue;
                 foreach (var prop in obj.GetType().GetProperties(BindingFlags.Public | BindingFlags.Instance))
                 {
                     if (prop.GetIndexParameters().Length > 0 || !prop.CanRead) continue;
-                    if (prop.Name.IndexOf("Technolog", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                    if (Reflect.IsDeniedMember(prop.Name)) continue;
+                    if (Reflect.IsScalarType(prop.PropertyType)) continue;
+                    bool tech = prop.Name.IndexOf("Technolog", StringComparison.OrdinalIgnoreCase) >= 0;
                     object value = null;
                     try { value = prop.GetValue(obj, null); } catch { continue; }
-                    if (value != null) queue.Enqueue(new KeyValuePair<object, int>(value, depth + 1));
+                    if (value == null || value is string) continue;
+                    if (Reflect.IsEnumerable(value) && !tech) continue;
+                    queue.Enqueue(new KeyValuePair<object, int>(value, depth + 1));
                 }
             }
+            diag["attempts"] = attempts;
+            diag["bfsVisited"] = visitedCount;
             return null;
         }
 
@@ -1959,8 +2538,8 @@ namespace TiaMcp.Worker
                 plan.ExportBackupPath = backupPath;
             }
 
-            var method = SelectMethod(s, target, plan.Member, plan.Arguments);
-            var args = ConvertArguments(s, plan.Arguments, method);
+            var method = SelectMethod(s, target, plan.Member, plan.Arguments, plan);
+            var args = ConvertArguments(s, plan.Arguments, method, plan);
             object returned = method.Invoke(target, args);
 
             var result = new JObject
@@ -1997,6 +2576,41 @@ namespace TiaMcp.Worker
                 result["verified"] = true;
                 if (plan.ExportBackupPath != null)
                     result["previousFileBackup"] = plan.ExportBackupPath;
+            }
+            if (plan.Action == "connect_node" && plan.PostApplyNodeRef != null)
+            {
+                var warnings = new JArray();
+                foreach (var member in new[] { "Address", "SubnetMask" })
+                {
+                    string key = member == "Address" ? "address" : "subnetMask";
+                    string value = Guard.GetString(plan.Params, key, false);
+                    if (string.IsNullOrWhiteSpace(value)) continue;
+                    try
+                    {
+                        ValidateIpValue(member, value);
+                        var setMethod = Reflect.FindMethod(plan.PostApplyNodeRef, "SetAttribute", 2);
+                        if (setMethod != null)
+                            setMethod.Invoke(plan.PostApplyNodeRef, new object[] { member, value });
+                        else
+                        {
+                            var prop = Reflect.FindProperty(plan.PostApplyNodeRef, member);
+                            if (prop == null || !prop.CanWrite)
+                                throw new InvalidOperationException("no SetAttribute/property for " + member);
+                            prop.SetValue(plan.PostApplyNodeRef, value, null);
+                        }
+                        var current = Reflect.TryGetDynamicAttribute(plan.PostApplyNodeRef, member);
+                        result[member] = Reflect.SerializeValue(current, 0);
+                        if (current == null ||
+                            !string.Equals(current.ToString(), value, StringComparison.OrdinalIgnoreCase))
+                            warnings.Add(member + " set to " + value +
+                                         " but read-back did not confirm; verify in TIA Portal");
+                    }
+                    catch (Exception ex)
+                    {
+                        warnings.Add(member + "=" + value + " could not be set: " + UnwrapMessage(ex));
+                    }
+                }
+                if (warnings.Count > 0) result["warnings"] = warnings;
             }
             if (plan.Member == "Delete")
             {
