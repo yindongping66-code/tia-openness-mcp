@@ -266,7 +266,7 @@ sealed class MockHost
         "project_create", "project_open", "project_info", "project_context",
         "list_blocks", "list_tags", "list_types", "create_tags", "export_block",
         "generate_from_scl", "compile", "project_save", "project_close",
-        "list_hardware", "list_networks", "list_technology_objects", "catalog_find", "list_drives",
+        "list_hardware", "list_networks", "list_technology_objects", "catalog_find", "probe_to_network", "list_drives",
         "list_hmi", "list_libraries",
         "object_browse", "object_get", "attribute_get",
         "operation_plan", "operation_apply", "operation_status", "operation_rollback",
@@ -421,6 +421,7 @@ sealed class MockHost
             "project_close" => ProjectClose(p),
             "list_hardware" => DomainList(p, "hardware"),
             "catalog_find" => CatalogFind(p),
+            "probe_to_network" => ProbeToNetwork(p),
             "list_networks" => DomainList(p, "network"),
             "list_technology_objects" => DomainList(p, "technology"),
             "list_drives" => DomainList(p, "drive"),
@@ -1571,7 +1572,7 @@ sealed class MockHost
             ("GSD:GSDML-V2.32-SIEMENS-SINAMICS_V90-20250306.XML/DAP/IDD_V90PN-V4.7", "6SL3 210-5Fxxx-xxFx", "SINAMICS V90 PN"),
             ("OrderNumber:6ES7 523-1BL00-0AA0/V2.1", "6ES7 523-1BL00-0AA0", "DI 16/DQ 16x24VDC/0.5A"),
             ("OrderNumber:6AV2 123-2GB03-0AX0/17.0.0.0", "6AV2 123-2GB03-0AX0", "KTP700 Basic PN"),
-            ("GSD:GSDML-V2.32-SIEMENS-SINAMICS_V90-20250306.XML/SM/IDS_TEL102", "telegram 102", "SIEMENS telegram 102, PZD-6/10"),
+            ("GSD:GSDML-V2.32-SIEMENS-SINAMICS_V90-20250306.XML/SM/IDS_TEL105", "telegram 105", "SIEMENS telegram 105, PZD-10/10"),
         };
         var entries = new JsonArray();
         foreach (var (typeId, article, name) in all)
@@ -1583,6 +1584,30 @@ sealed class MockHost
                 entries.Add(new JsonObject { ["TypeIdentifier"] = typeId, ["ArticleNumber"] = article, ["Name"] = name });
         }
         return new JsonObject { ["ok"] = true, ["query"] = query, ["count"] = entries.Count, ["entries"] = entries };
+    }
+
+    private JsonObject ProbeToNetwork(JsonObject p)
+    {
+        var s = GetSession(p);
+        var axes = new JsonArray();
+        foreach (var plc in s.Plcs)
+            foreach (var t in plc.Technology)
+                axes.Add(new JsonObject { ["name"] = t.Name, ["type"] = t.Type, ["parameterCount"] = 5,
+                    ["parameters"] = new JsonArray(
+                        new JsonObject { ["name"] = "Mechanics.LeadScrew", ["value"] = 10.0, ["valueType"] = "System.Double" },
+                        new JsonObject { ["name"] = "PositionLimits_SW.Active", ["value"] = false, ["valueType"] = "System.Boolean" },
+                        new JsonObject { ["name"] = "DynamicDefaults.Velocity", ["value"] = 100.0, ["valueType"] = "System.Double" },
+                        new JsonObject { ["name"] = "_Sensor[1].ActiveHoming.DigitalInput", ["value"] = null, ["valueType"] = "Siemens.Engineering.SW.Tags.PlcTag" },
+                        new JsonObject { ["name"] = "Sensor[1].ActiveHoming.SwitchLevel", ["value"] = true, ["valueType"] = "System.Boolean" }) });
+        var devs = new JsonArray();
+        foreach (var d in s.Devices)
+            devs.Add(new JsonObject { ["device"] = d.Name, ["items"] = new JsonArray(
+                new JsonObject { ["item"] = "PROFINET interface", ["isInterface"] = true, ["isPort"] = false,
+                    ["attributes"] = new JsonObject { ["node.PnDeviceName"] = d.Name.ToLowerInvariant(), ["node.PnDeviceNameAutoGeneration"] = true, ["PnSendClock"] = 4000000, ["IsochronousMode"] = true, ["ioConnector.RtClass"] = "IRT" } }) });
+        return new JsonObject { ["ok"] = true, ["readOnly"] = true, ["mock"] = true,
+            ["technologyObjects"] = axes, ["devices"] = devs, ["subnets"] = new JsonArray(),
+            ["mcServo"] = new JsonObject { ["Factor"] = 1.0, ["DataExchangeMode"] = "Synchronous",
+                ["SynchronousApplicationCycleTime"] = 4.0, ["CycleTimeDistributedIO"] = 4.0 } };
     }
 
     private JsonObject DomainList(JsonObject p, string domain)
@@ -2239,6 +2264,7 @@ sealed class MockHost
     {
         "create_device", "plug_module", "delete_item", "create_subnet", "connect_node",
         "create_io_system", "connect_io", "create_technology_object", "delete_technology_object", "connect_technology_object_drive",
+        "set_to_parameters", "set_profinet_names_irt",
         "instantiate_library", "import", "export",
         // 容忍的别名（契约外但无害）：驱动/HMI/画面创建归一到通用创建。
         "create_drive", "create_hmi", "create_screen"
@@ -2638,6 +2664,22 @@ sealed class MockHost
                 return (Preview($"connect TO {axis} to telegram {telegram} on {dev.Name} (mock)",
                     new JsonObject { ["axis"] = axis, ["device"] = dev.Name, ["telegram"] = telegram }),
                     snapshot, true, "R2", Fp(snapshot));
+            }
+            case "set_to_parameters":
+            {
+                var plc = ResolvePlcForPlan(s, plan, warnings);
+                var axis = ParamStr(plan, "axis", "name");
+                if (!plc.Technology.Any(t => t.Name.Equals(axis, StringComparison.OrdinalIgnoreCase)))
+                    throw NotFound("technology object not found: " + axis);
+                var snapshot = new JsonObject { ["plc"] = plc.Name, ["axis"] = axis, ["mock"] = true };
+                return (Preview($"set TO parameters on {axis} (mock)",
+                    new JsonObject { ["axis"] = axis }), snapshot, false, "R2", Fp(snapshot));
+            }
+            case "set_profinet_names_irt":
+            {
+                var snapshot = new JsonObject { ["mock"] = true };
+                return (Preview("set PROFINET names/IRT/topology (mock)",
+                    new JsonObject()), snapshot, false, "R2", Fp(snapshot));
             }
             case "delete_technology_object":
             {
@@ -3511,6 +3553,19 @@ sealed class MockHost
                 s.Dirty = true;
                 return (Fields(("connected", axis), ("device", deviceName), ("telegram", telegram)),
                     new JsonObject { ["kind"] = "connectTechnologyObjectDrive", ["axis"] = axis, ["device"] = deviceName });
+            }
+            case "set_to_parameters":
+            {
+                var axis = ParamStr(plan, "axis", "name");
+                s.Dirty = true;
+                return (Fields(("axis", axis), ("appliedCount", 1), ("failedCount", 0)),
+                    new JsonObject { ["kind"] = "none" });
+            }
+            case "set_profinet_names_irt":
+            {
+                s.Dirty = true;
+                return (Fields(("appliedCount", 1), ("failedCount", 0)),
+                    new JsonObject { ["kind"] = "none" });
             }
             case "delete_technology_object":
             {

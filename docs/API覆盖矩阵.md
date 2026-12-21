@@ -63,6 +63,6 @@ OPC UA、S7 PUT/GET、CPU Web API、WinCC Unified Runtime ODK/OpenPipe/GraphQL�
 
 ## 真机验证记录（2026-12-21，TIA Portal V20）
 
-三轴 V90 工程全流程 41 步完成，编译 0 错误 1 警告（工艺报警文本列表缺失），未下载/在线/强制。已验证：项目创建/保存/关闭；硬件目录检索与设备创建（S7-1511-1 PN FW V4.0、3× SINAMICS V90 PN GSD、KTP700 Basic PN、16DI/16DO）；模块插入；子网创建、节点连接与 IP 设置；IO 系统创建与驱动连接；3 个 `TO_PositioningAxis` V8.0 创建；报文 102 子模块插入驱动项并经 `AxisHardwareConnectionProvider` 与 TO 关联；IO 变量表创建；9 个 LAD 块 SimaticML XML 导入；整机编译。
+三轴 V90 工程全流程 46 步完成，编译 0 错误 1 警告（工艺报警文本列表缺失），未下载/在线/强制。已验证：项目创建/保存/关闭；硬件目录检索与设备创建（S7-1511-1 PN FW V4.0、3× SINAMICS V90 PN GSD、KTP700 Basic PN、16DI/16DO）；模块插入；子网创建、节点连接与 IP 设置；IO 系统创建与驱动连接；3 个 `TO_PositioningAxis` V8.0 创建；2025 版 GSD（`SINAMICS_V90-20250306`）报文 105（`IDS_TEL105`）子模块插入驱动项并经 `AxisHardwareConnectionProvider` 与 TO 关联；`tia_probe_to_network` 只读枚举与 `set_to_parameters` 逐项写入 TO 参数（机械/动态/软限位/硬限位与回零开关 PlcTag 地址）；`set_profinet_names_irt` 写入 PROFINET 设备名（Node `PnDeviceName`）、IRT 4ms 发送周期/等时同步/IoConnector `RtClass`/端口拓扑/MC_Servo `Factor`；IO 变量表创建；9 个 LAD 块 SimaticML XML 导入；整机编译。
 
-未验证/缺口：报文 105 在 V90 GSD 子模块列表中不存在，报文 102 仅为明确标注的可编译替代（105 需 Startdrive 集成路线）；TO 机械/回零/软限位/动态参数未逐项设置；HMI 画面与变量未生成；PROFINET 设备名、IRT 模式与发送周期未设置；在线/下载/强制、Safety、V21/V21.1、PLCSIM/Test Suite 均未启用或未验证。
+未验证/缺口：HMI 画面与变量未生成；在线/下载/强制、Safety、V21/V21.1、PLCSIM/Test Suite 均未启用或未验证；其他设备/固件/目录组合下的 TO 参数与 IRT 路径仍需逐项真机验证。

@@ -32,7 +32,7 @@ public static class TiaContract
         "tia_list_drives", "tia_list_hmi", "tia_list_libraries",
         "tia_object_browse", "tia_object_get", "tia_attribute_get",
         "tia_operation_plan", "tia_operation_apply", "tia_operation_status",
-        "tia_operation_rollback"
+        "tia_operation_rollback", "tia_probe_to_network"
     };
 
     public static readonly string[] PromptNames =

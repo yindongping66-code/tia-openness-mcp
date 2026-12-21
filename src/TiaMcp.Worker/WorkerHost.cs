@@ -79,7 +79,7 @@ namespace TiaMcp.Worker
             "list_blocks", "list_tags", "list_types", "create_tags",
             "export_block", "generate_from_scl", "compile",
             "project_save", "project_close",
-            "list_hardware", "list_networks", "list_technology_objects", "catalog_find",
+            "list_hardware", "list_networks", "list_technology_objects", "catalog_find", "probe_to_network",
             "list_drives", "list_hmi", "list_libraries",
             "object_browse", "object_get", "attribute_get",
             "operation_plan", "operation_apply", "operation_status", "operation_rollback",
@@ -239,6 +239,7 @@ namespace TiaMcp.Worker
                 case "project_close": return ProjectClose(p);
                 case "list_hardware": return ListDomain(p, "hardware");
                 case "catalog_find": return CatalogFind(p);
+                case "probe_to_network": return ProbeToNetwork(p);
                 case "list_networks": return ListDomain(p, "network");
                 case "list_technology_objects": return ListDomain(p, "technology");
                 case "list_drives": return ListDomain(p, "drive");

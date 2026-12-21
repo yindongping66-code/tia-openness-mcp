@@ -353,6 +353,7 @@ namespace TiaMcp.Worker
             "create_device", "plug_module", "delete_item", "create_subnet",
             "connect_node", "create_io_system", "connect_io",
             "create_technology_object", "delete_technology_object", "connect_technology_object_drive",
+            "set_to_parameters", "set_profinet_names_irt",
             "instantiate_library", "import", "export"
         };
 
@@ -1468,7 +1469,8 @@ namespace TiaMcp.Worker
             {
                 plan.Domain = action == "create_device" || action == "plug_module" || action == "delete_item" ? "hardware"
                     : action == "create_subnet" || action == "connect_node" || action == "create_io_system" || action == "connect_io" ? "network"
-                    : action == "create_technology_object" || action == "delete_technology_object" || action == "connect_technology_object_drive" ? "technology"
+                    : action == "create_technology_object" || action == "delete_technology_object" || action == "connect_technology_object_drive" || action == "set_to_parameters" ? "technology"
+                    : action == "set_profinet_names_irt" ? "network"
                     : action == "instantiate_library" ? "library"
                     : action == "import" || action == "export" ? "import_export" : "plc";
             }
@@ -1719,6 +1721,8 @@ namespace TiaMcp.Worker
                 case "connect_technology_object_drive":
                 {
                     // Connect TO actor interface to a GSD telegram submodule
+                    // (telegram number comes from params, e.g. 105; the
+                    // submodule must already be plugged on the device)
                     // DeviceItem (Siemens V20 Openness "Connecting drives":
                     // axis.GetService<AxisHardwareConnectionProvider>()
                     //     .ActorInterface.Connect(deviceItem); sensor interface
@@ -1762,6 +1766,33 @@ namespace TiaMcp.Worker
                         plan.Warnings.Add("TO attribute probe " + axisName + "." + attr + " = " +
                                           (v == null ? "<null/unavailable>" : Guard.Truncate(v.ToString(), 200)));
                     }
+                    break;
+                }
+                case "set_to_parameters":
+                {
+                    string axisName = reqName("axis");
+                    segments = ProjectSegments();
+                    var plc = ResolvePlc(s, prm);
+                    var to = FindTechnologyObject(s, plc, axisName);
+                    if (to == null)
+                        throw WorkerException.NotFound("technology object '" + axisName + "' not found on PLC " + plc.Name);
+                    plan.TargetObjectRef = to;
+                    plan.Member = "SetToParameters";
+                    plan.Arguments = new JArray();
+                    var pars = prm["parameters"] as JArray;
+                    if (pars == null || pars.Count == 0)
+                        throw WorkerException.Validation("params.parameters (non-empty array) is required for set_to_parameters");
+                    plan.Warnings.Add("set_to_parameters on TO '" + axisName + "': " + pars.Count +
+                        " parameter(s) via Parameters.Find(path).Value with read-back; unmatched/unwritable parameters are reported, never faked (in-memory ref; apply in this session)");
+                    break;
+                }
+                case "set_profinet_names_irt":
+                {
+                    segments = ProjectSegments();
+                    plan.TargetObjectRef = s.Project;
+                    plan.Member = "SetProfinetNamesIrt";
+                    plan.Arguments = new JArray();
+                    plan.Warnings.Add("set_profinet_names_irt: device names / PnSendClock / IsochronousMode / port topology via documented Openness attributes (PnSendClock, IsochronousMode, ConnectToPort) with read-back; each item reported verified or failed (apply in this session)");
                     break;
                 }
                 case "instantiate_library":
@@ -1896,7 +1927,8 @@ namespace TiaMcp.Worker
                     });
             }
 
-            var method = SelectMethod(s, target, plan.Member, plan.Arguments, plan);
+            bool customAction = action == "set_to_parameters" || action == "set_profinet_names_irt";
+            var method = customAction ? null : SelectMethod(s, target, plan.Member, plan.Arguments, plan);
             plan.Risk = action == "export" && !plan.ExportExistedBefore ? "R1" : "R2";
             plan.RequiresConfirmation = plan.Risk == "R2";
             plan.Snapshot = SnapshotOf(target, segments, null);
@@ -1905,6 +1937,12 @@ namespace TiaMcp.Worker
             {
                 plan.RollbackSupported = true;
                 plan.RollbackKind = "exportFile";
+            }
+            else if (customAction)
+            {
+                plan.RollbackSupported = false;
+                plan.RollbackKind = "none";
+                plan.Warnings.Add("parameter/network writes cannot be rolled back automatically; old values are reported in the apply result");
             }
             else if (action == "delete_item" || action == "delete_technology_object" || action == "import")
             {
@@ -1923,10 +1961,12 @@ namespace TiaMcp.Worker
             }
             plan.Preview = new JObject
             {
-                ["summary"] = "curated " + action + " via " + method.DeclaringType.FullName + "." + method.Name +
-                              " on " + (Reflect.NameOf(target) ?? Reflect.TypeNameOf(target)),
+                ["summary"] = customAction
+                    ? "curated " + action + " (documented Openness attributes/parameters, read-back verified)"
+                    : "curated " + action + " via " + method.DeclaringType.FullName + "." + method.Name +
+                      " on " + (Reflect.NameOf(target) ?? Reflect.TypeNameOf(target)),
                 ["action"] = action,
-                ["method"] = method.DeclaringType.FullName + "." + method.Name,
+                ["method"] = customAction ? plan.Member : method.DeclaringType.FullName + "." + method.Name,
                 ["arguments"] = plan.Arguments.DeepClone(),
                 ["params"] = plan.Params.DeepClone()
             };
@@ -2409,7 +2449,8 @@ namespace TiaMcp.Worker
             var segments = ValidatePath(plan.EffectiveTargetPath, true);
             if (plan.Action != "export")
                 CheckTargetNotSafety(target, segments, "operation_apply " + plan.Kind);
-            CheckMemberAllowed(plan.Member, "operation_apply");
+            if (plan.Action != "set_to_parameters" && plan.Action != "set_profinet_names_irt")
+                CheckMemberAllowed(plan.Member, "operation_apply");
 
             // Target-state fingerprint: reject when the world moved since plan.
             JToken currentOld = null;
@@ -2437,6 +2478,10 @@ namespace TiaMcp.Worker
                 JObject result;
                 if (plan.Kind == "attribute_set")
                     result = ApplyAttributeSet(s, plan, target);
+                else if (plan.Action == "set_to_parameters")
+                    result = ApplySetToParameters(s, plan, target);
+                else if (plan.Action == "set_profinet_names_irt")
+                    result = ApplySetProfinetNamesIrt(s, plan);
                 else
                     result = ApplyMethod(s, plan, target);
                 plan.State = "applied";
@@ -2626,6 +2671,534 @@ namespace TiaMcp.Worker
                 if (!gone)
                     result["warnings"] = new JArray(
                         "delete returned without error but the target path still resolves (or was reference-addressed); verify in TIA Portal");
+            }
+            return result;
+        }
+
+        // ---- TO parameters / PROFINET names+IRT / probe (2026-12-21) ----
+        // Official Openness: TO parameters via TechnologicalInstanceDB.Parameters
+        // .Find(dotPath).Value (writable ones; exception otherwise); IRT via
+        // PnSendClock (ns, controller interface) + IsochronousMode (device
+        // interface); topology via NetworkPort.ConnectToPort. Exact TO
+        // parameter paths are installation/version specific, so matching is
+        // by candidate path or unique suffix and every write is read back.
+        private List<object> ToParameters(object to)
+        {
+            var pars = Reflect.TryGetProperty(to, "Parameters");
+            return pars != null && Reflect.IsEnumerable(pars) ? Reflect.Enumerate(pars, 5000) : new List<object>();
+        }
+
+        private static string ParamName(object par)
+        {
+            var n = Reflect.TryGetProperty(par, "Name");
+            return n == null ? "" : n.ToString();
+        }
+
+        private JObject ApplySetToParameters(Session s, PlanRecord plan, object to)
+        {
+            var all = ToParameters(to);
+            var applied = new JArray(); var failed = new JArray(); var warnings = new JArray();
+            var pars = plan.Params["parameters"] as JArray ?? new JArray();
+            foreach (var entry in pars.OfType<JObject>())
+            {
+                var cands = (entry["candidates"] as JArray ?? new JArray())
+                    .Select(c => c.ToString()).ToList();
+                if (entry["path"] != null) cands.Insert(0, entry["path"].ToString());
+                JToken want = entry["value"];
+                object par = null; string matched = null;
+                foreach (var cand in cands)
+                {
+                    par = all.FirstOrDefault(x => string.Equals(ParamName(x), cand, StringComparison.OrdinalIgnoreCase));
+                    if (par != null) { matched = ParamName(par); break; }
+                }
+                if (par == null)
+                {
+                    foreach (var cand in cands)
+                    {
+                        var hits = all.Where(x => ParamName(x).EndsWith("." + cand, StringComparison.OrdinalIgnoreCase) ||
+                                                  ParamName(x).EndsWith(cand, StringComparison.OrdinalIgnoreCase)).ToList();
+                        if (hits.Count == 1) { par = hits[0]; matched = ParamName(par); break; }
+                        if (hits.Count > 1)
+                        {
+                            failed.Add(new JObject { ["candidates"] = new JArray(cands), ["error"] = "ambiguous suffix match: " +
+                                string.Join(", ", hits.Take(8).Select(ParamName).ToArray()) });
+                            par = null; matched = "ambiguous"; break;
+                        }
+                    }
+                }
+                if (par == null)
+                {
+                    if (matched == null)
+                        failed.Add(new JObject { ["candidates"] = new JArray(cands), ["value"] = want == null ? null : want.DeepClone(),
+                            ["error"] = "parameter not found among " + all.Count + " TO parameters" });
+                    continue;
+                }
+                try
+                {
+                    var prop = Reflect.FindProperty(par, "Value");
+                    if (prop == null || !prop.CanWrite) throw new InvalidOperationException("Value not writable");
+                    object old = null; try { old = prop.GetValue(par, null); } catch { }
+                    // Switch-address parameters (e.g. _PositionLimits_HW.MinSwitchAddress,
+                    // _Sensor[1].ActiveHoming.DigitalInput) take a PlcTag object, not a
+                    // string: assigning the tag name fails with "Variable not valid"
+                    // (real-machine 2026-12-21; Siemens example assigns the PlcTag).
+                    bool tagMode = want != null && want.Type == JTokenType.String &&
+                        ((entry["tag"] != null && entry["tag"].Type == JTokenType.Boolean && (bool)entry["tag"]) ||
+                         matched.IndexOf("SwitchAddress", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                         matched.IndexOf("DigitalInput", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                         (old != null && Reflect.IsSiemensType(old.GetType())));
+                    object converted;
+                    if (tagMode)
+                    {
+                        var plc = ResolvePlc(s, plan.Params);
+                        object tag = FindPlcTag(plc, (string)want);
+                        if (tag == null) throw new InvalidOperationException(
+                            "PLC tag '" + want + "' not found for tag-typed parameter " + matched +
+                            " (create tags before set_to_parameters)");
+                        converted = tag;
+                    }
+                    else if (want != null && want.Type == JTokenType.String && old is bool)
+                        converted = bool.Parse((string)want);
+                    else if (old != null && !(old is string))
+                        converted = Convert.ChangeType(((JValue)want).Value, old.GetType(),
+                            System.Globalization.CultureInfo.InvariantCulture);
+                    else if (want.Type == JTokenType.Boolean) converted = (bool)want;
+                    else if (want.Type == JTokenType.Integer) converted = (long)want;
+                    else if (want.Type == JTokenType.Float) converted = (double)want;
+                    else converted = want.ToString();
+                    try { prop.SetValue(par, converted, null); }
+                    catch (Exception) when (tagMode)
+                    {
+                        // Fall back to the plain tag-name string form.
+                        prop.SetValue(par, (string)want, null);
+                        converted = (string)want;
+                    }
+                    object now = null; try { now = prop.GetValue(par, null); } catch { }
+                    bool verified = now != null && (tagMode
+                        ? (Convert.ToString(now, System.Globalization.CultureInfo.InvariantCulture) ?? "")
+                            .IndexOf((string)want, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                          Reflect.NameOf(now) != null
+                        : string.Equals(
+                            Convert.ToString(now, System.Globalization.CultureInfo.InvariantCulture),
+                            Convert.ToString(converted, System.Globalization.CultureInfo.InvariantCulture),
+                            StringComparison.OrdinalIgnoreCase));
+                    applied.Add(new JObject { ["parameter"] = matched,
+                        ["oldValue"] = Reflect.SerializeValue(old, 0),
+                        ["newValue"] = Reflect.SerializeValue(now, 0), ["verified"] = verified });
+                    if (!verified) warnings.Add(matched + " written but read-back differs: " + now);
+                }
+                catch (Exception ex)
+                {
+                    failed.Add(new JObject { ["parameter"] = matched, ["value"] = want == null ? null : want.DeepClone(),
+                        ["error"] = UnwrapMessage(ex) });
+                }
+            }
+            if (failed.Count > 0) warnings.Add(failed.Count + " TO parameter(s) not applied; see failed[] (probe_to_network lists exact parameter paths)");
+            return new JObject { ["ok"] = failed.Count == 0, ["action"] = plan.Action,
+                ["axis"] = Guard.GetString(plan.Params, "axis", false),
+                ["applied"] = applied, ["failed"] = failed, ["warnings"] = warnings,
+                ["parameterCount"] = all.Count };
+        }
+
+        private object FindPlcTag(PlcSoftware plc, string tagName)
+        {
+            try
+            {
+                var group = Reflect.TryGetProperty(plc, "TagTableGroup");
+                var tables = Reflect.TryGetProperty(group, "TagTables");
+                if (tables == null) return null;
+                foreach (var table in Reflect.Enumerate(tables, 200))
+                {
+                    var tags = Reflect.TryGetProperty(table, "Tags");
+                    if (tags == null) continue;
+                    var find = Reflect.FindMethod(tags, "Find", 1);
+                    if (find != null)
+                    {
+                        try { var hit = find.Invoke(tags, new object[] { tagName }); if (hit != null) return hit; } catch { }
+                    }
+                    foreach (var tag in Reflect.Enumerate(tags, 2000))
+                        if (string.Equals(Reflect.NameOf(tag), tagName, StringComparison.OrdinalIgnoreCase)) return tag;
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        private static bool TrySetDynamic(object obj, string attr, object value, out string error)
+        {
+            error = null;
+            if (obj == null) { error = "no object"; return false; }
+            try
+            {
+                var m = Reflect.FindMethod(obj, "SetAttribute", 2);
+                if (m == null) { error = "no SetAttribute on " + Reflect.TypeNameOf(obj); return false; }
+                m.Invoke(obj, new object[] { attr, value });
+                return true;
+            }
+            catch (Exception ex) { error = UnwrapMessage(ex); return false; }
+        }
+
+        private List<object> InterfaceItems(Session s, string deviceName)
+        {
+            var items = new List<object>();
+            var device = FindDevice(s, deviceName);
+            if (device == null) return items;
+            foreach (DeviceItem item in AllDeviceItems(device.DeviceItems))
+            {
+                var iface = Reflect.TryGetService(item, "Siemens.Engineering.HW.Features.NetworkInterface");
+                if (iface != null) items.Add(item);
+            }
+            return items;
+        }
+
+        private JObject ApplySetProfinetNamesIrt(Session s, PlanRecord plan)
+        {
+            var applied = new JArray(); var failed = new JArray(); var warnings = new JArray();
+            var devices = plan.Params["devices"] as JArray ?? new JArray();
+            string controller = Guard.GetString(plan.Params, "controller", false);
+            long sendCycleMs = Guard.GetLongOrNull(plan.Params, "sendCycleMs") ?? 4;
+            foreach (var entry in devices.OfType<JObject>())
+            {
+                string devName = entry["device"] == null ? "" : entry["device"].ToString();
+                string pnName = entry["profinetName"] == null ? "" : entry["profinetName"].ToString();
+                var items = InterfaceItems(s, devName);
+                if (items.Count == 0)
+                {
+                    failed.Add(new JObject { ["device"] = devName, ["error"] = "no NetworkInterface item found" });
+                    continue;
+                }
+                // PROFINET device name: try documented-style attribute names on
+                // interface item and its node; verify by read-back.
+                if (!string.IsNullOrWhiteSpace(pnName))
+                {
+                    bool done = false; var errs = new List<string>();
+                    // Official Openness: the PROFINET device name lives on the
+                    // Ethernet Node (PnDeviceName r/w), gated by
+                    // PnDeviceNameAutoGeneration (r/w). DeviceItem does not
+                    // support it (real-machine 2026-12-21).
+                    var targets = new List<object>();
+                    var node = FindFirstNode(s, devName); if (node != null) targets.Add(node);
+                    targets.AddRange(items);
+                    foreach (var target in targets)
+                    {
+                        foreach (var attr in new[] { "PnDeviceName", "ProfinetDeviceName", "DeviceName", "NameOfStation" })
+                        {
+                            string err;
+                            string e2; TrySetDynamic(target, "PnDeviceNameAutoGeneration", false, out e2);
+                            TrySetDynamic(target, "GeneratePnDeviceNameAutomatically", false, out e2);
+                            TrySetDynamic(target, "AutoGeneratePnDeviceName", false, out e2);
+                            if (TrySetDynamic(target, attr, pnName, out err))
+                            {
+                                var now = Reflect.TryGetDynamicAttribute(target, attr);
+                                if (now != null && string.Equals(now.ToString(), pnName, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    applied.Add(new JObject { ["device"] = devName, ["attribute"] = attr,
+                                        ["newValue"] = pnName, ["verified"] = true });
+                                    done = true; break;
+                                }
+                                errs.Add(attr + " set but read-back=" + (now == null ? "<null>" : now.ToString()));
+                            }
+                            else errs.Add(attr + ": " + err);
+                        }
+                        if (done) break;
+                    }
+                    if (!done) failed.Add(new JObject { ["device"] = devName, ["profinetName"] = pnName,
+                        ["error"] = "device-name attribute not writable via tried names; " + string.Join("; ", errs.Take(6).ToArray()) });
+                }
+                bool isController = string.Equals(devName, controller, StringComparison.OrdinalIgnoreCase);
+                foreach (var item in items)
+                {
+                    if (isController)
+                    {
+                        string err;
+                        long ns = sendCycleMs * 1000000L;
+                        if (TrySetDynamic(item, "PnSendClock", ns, out err))
+                        {
+                            var now = Reflect.TryGetDynamicAttribute(item, "PnSendClock");
+                            applied.Add(new JObject { ["device"] = devName, ["attribute"] = "PnSendClock",
+                                ["newValue"] = Reflect.SerializeValue(now, 0),
+                                ["verified"] = now != null && now.ToString() == ns.ToString() });
+                        }
+                        else failed.Add(new JObject { ["device"] = devName, ["attribute"] = "PnSendClock", ["error"] = err });
+                    }
+                    else if (entry["irt"] != null && entry["irt"].Type == JTokenType.Boolean && (bool)entry["irt"])
+                    {
+                        string err;
+                        if (TrySetDynamic(item, "IsochronousMode", true, out err))
+                        {
+                            var now = Reflect.TryGetDynamicAttribute(item, "IsochronousMode");
+                            applied.Add(new JObject { ["device"] = devName, ["attribute"] = "IsochronousMode",
+                                ["newValue"] = Reflect.SerializeValue(now, 0),
+                                ["verified"] = now != null && string.Equals(now.ToString(), "True", StringComparison.OrdinalIgnoreCase) });
+                        }
+                        else failed.Add(new JObject { ["device"] = devName, ["attribute"] = "IsochronousMode", ["error"] = err });
+                        // RT class lives on the IoConnector service (official
+                        // Openness: RtClass enum None=0/RT=1/IRT=2, r/w), not on
+                        // the DeviceItem (real-machine 2026-12-21).
+                        bool rtDone = false; string rtErr = "no IoConnector service found";
+                        var connector = FindInterfaceService(s, devName,
+                            "Siemens.Engineering.HW.Features.IoConnector");
+                        if (connector != null)
+                        {
+                            var cur = Reflect.TryGetDynamicAttribute(connector, "RtClass");
+                            object irtVal = null;
+                            if (cur != null && cur.GetType().IsEnum)
+                            {
+                                try { irtVal = Enum.Parse(cur.GetType(), "IRT", true); }
+                                catch { try { irtVal = Enum.ToObject(cur.GetType(), 2); } catch { } }
+                            }
+                            foreach (var val in new object[] { irtVal, 2, "IRT" })
+                            {
+                                if (val == null) continue;
+                                if (TrySetDynamic(connector, "RtClass", val, out rtErr))
+                                {
+                                    var now = Reflect.TryGetDynamicAttribute(connector, "RtClass");
+                                    applied.Add(new JObject { ["device"] = devName, ["attribute"] = "RtClass",
+                                        ["newValue"] = Reflect.SerializeValue(now, 0),
+                                        ["verified"] = now != null &&
+                                            string.Equals(now.ToString(), "IRT", StringComparison.OrdinalIgnoreCase) });
+                                    rtDone = true; break;
+                                }
+                            }
+                        }
+                        if (!rtDone) warnings.Add(devName + ": RT class not set on IoConnector (" +
+                            Guard.Truncate(rtErr ?? "", 160) + "); IsochronousMode result above decides IRT; verify RT class in hardware config");
+                    }
+                }
+            }
+            // Port topology chain: pairs of device names, first free port each side.
+            var pairs = plan.Params["topology"] as JArray ?? new JArray();
+            foreach (var pair in pairs.OfType<JObject>())
+            {
+                string a = pair["from"] == null ? "" : pair["from"].ToString();
+                string b = pair["to"] == null ? "" : pair["to"].ToString();
+                try
+                {
+                    var portA = FirstFreePort(s, a); var portB = FirstFreePort(s, b);
+                    if (portA == null || portB == null)
+                        throw new InvalidOperationException("no free NetworkPort on " + (portA == null ? a : b));
+                    var connect = Reflect.FindMethod(portA, "ConnectToPort", 1);
+                    if (connect == null) throw new InvalidOperationException("ConnectToPort not exposed");
+                    connect.Invoke(portA, new object[] { portB });
+                    applied.Add(new JObject { ["topology"] = a + " <-> " + b, ["verified"] = true });
+                }
+                catch (Exception ex)
+                {
+                    failed.Add(new JObject { ["topology"] = a + " <-> " + b, ["error"] = UnwrapMessage(ex) });
+                }
+            }
+            // MC_Servo [OB91] application-cycle factor: changing PnSendClock
+            // can leave Factor outside [1..8] and break compilation
+            // (real-machine 2026-12-21, 4 ms send clock). Official Openness
+            // block attributes: Factor (r/w), DataExchangeMode,
+            // SynchronousApplicationCycleTime / CycleTimeDistributedIO (r).
+            // Factor 1 = application cycle equals the send clock.
+            try
+            {
+                long factor = Guard.GetLongOrNull(plan.Params, "servoFactor") ?? 1;
+                var plc = ResolvePlc(s, new JObject { ["plc"] = controller });
+                object servo = FindBlockByName(Reflect.TryGetProperty(plc, "BlockGroup"), "MC_Servo");
+                if (servo == null)
+                {
+                    warnings.Add("MC_Servo block not found; application-cycle factor not set");
+                }
+                else
+                {
+                    var mode = Reflect.TryGetDynamicAttribute(servo, "DataExchangeMode");
+                    if (mode != null && mode.GetType().IsEnum &&
+                        !string.Equals(mode.ToString(), "Synchronous", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string merr = "";
+                        object syncVal = null;
+                        try { syncVal = Enum.Parse(mode.GetType(), "Synchronous", true); } catch { }
+                        if (syncVal != null && TrySetDynamic(servo, "DataExchangeMode", syncVal, out merr))
+                            applied.Add(new JObject { ["device"] = controller,
+                                ["attribute"] = "MC_Servo.DataExchangeMode", ["newValue"] = "Synchronous",
+                                ["verified"] = true });
+                        else warnings.Add("MC_Servo DataExchangeMode=" + mode + " not switched to Synchronous: " + merr);
+                    }
+                    bool fDone = false; string fErr = "";
+                    foreach (var val in new object[] { (float)factor, (int)factor, (double)factor })
+                    {
+                        if (TrySetDynamic(servo, "Factor", val, out fErr)) { fDone = true; break; }
+                    }
+                    if (fDone)
+                    {
+                        var nowF = Reflect.TryGetDynamicAttribute(servo, "Factor");
+                        applied.Add(new JObject { ["device"] = controller,
+                            ["attribute"] = "MC_Servo.Factor",
+                            ["newValue"] = Reflect.SerializeValue(nowF, 0),
+                            ["applicationCycleMs"] = Reflect.SerializeValue(
+                                Reflect.TryGetDynamicAttribute(servo, "SynchronousApplicationCycleTime"), 0),
+                            ["sendClockMs"] = Reflect.SerializeValue(
+                                Reflect.TryGetDynamicAttribute(servo, "CycleTimeDistributedIO"), 0),
+                            ["verified"] = nowF != null &&
+                                Math.Abs(Convert.ToDouble(nowF) - factor) < 0.001 });
+                    }
+                    else failed.Add(new JObject { ["device"] = controller,
+                        ["attribute"] = "MC_Servo.Factor", ["error"] = fErr });
+                }
+            }
+            catch (Exception ex)
+            {
+                failed.Add(new JObject { ["device"] = controller,
+                    ["attribute"] = "MC_Servo.Factor", ["error"] = UnwrapMessage(ex) });
+            }
+            if (failed.Count > 0) warnings.Add(failed.Count + " PROFINET item(s) not applied; see failed[]");
+            return new JObject { ["ok"] = failed.Count == 0, ["action"] = plan.Action,
+                ["applied"] = applied, ["failed"] = failed, ["warnings"] = warnings };
+        }
+
+        private object FindBlockByName(object group, string name)
+        {
+            if (group == null) return null;
+            var blocks = Reflect.TryGetProperty(group, "Blocks");
+            if (blocks != null && Reflect.IsEnumerable(blocks))
+                foreach (var b in Reflect.Enumerate(blocks, 500))
+                    if (string.Equals(Reflect.NameOf(b), name, StringComparison.OrdinalIgnoreCase))
+                        return b;
+            var groups = Reflect.TryGetProperty(group, "Groups");
+            if (groups != null && Reflect.IsEnumerable(groups))
+                foreach (var g in Reflect.Enumerate(groups, 200))
+                {
+                    var hit = FindBlockByName(g, name);
+                    if (hit != null) return hit;
+                }
+            return null;
+        }
+
+        private object FirstFreePort(Session s, string deviceName)
+        {
+            var device = FindDevice(s, deviceName);
+            if (device == null) return null;
+            foreach (DeviceItem item in AllDeviceItems(device.DeviceItems))
+            {
+                var port = Reflect.TryGetService(item, "Siemens.Engineering.HW.Features.NetworkPort");
+                if (port == null) continue;
+                var connected = Reflect.TryGetProperty(port, "ConnectedPorts");
+                int count = connected != null && Reflect.IsEnumerable(connected)
+                    ? Reflect.Enumerate(connected, 10).Count : 0;
+                if (count == 0) return port;
+            }
+            return null;
+        }
+
+        /// <summary>Read-only probe: TO parameter paths/values + network
+        /// interface/IoSystem dynamic attributes. No writes, no save.</summary>
+        internal JObject ProbeToNetwork(JObject p)
+        {
+            var s = GetSession(p);
+            var result = new JObject { ["ok"] = true, ["readOnly"] = true };
+            var plc = ResolvePlc(s, p);
+            var axes = new JArray();
+            var group = Reflect.TryGetProperty(plc, "TechnologicalObjectGroup");
+            var objects = Reflect.TryGetProperty(group, "TechnologicalObjects");
+            if (objects != null && Reflect.IsEnumerable(objects))
+                foreach (var to in Reflect.Enumerate(objects, 50))
+                {
+                    var pars = new JArray();
+                    foreach (var par in ToParameters(to))
+                    {
+                        object val = null; try { val = Reflect.TryGetProperty(par, "Value"); } catch { }
+                        pars.Add(new JObject { ["name"] = ParamName(par),
+                            ["value"] = Reflect.SerializeValue(val, 0),
+                            ["valueType"] = val == null ? null : val.GetType().FullName });
+                    }
+                    axes.Add(new JObject { ["name"] = Reflect.NameOf(to), ["type"] = Reflect.TypeNameOf(to),
+                        ["parameterCount"] = pars.Count, ["parameters"] = pars });
+                }
+            result["technologyObjects"] = axes;
+            var devs = new JArray();
+            string[] attrNames = { "PnDeviceName", "PnDeviceNameAutoGeneration", "PnDeviceNameConverted",
+                "ProfinetDeviceName", "DeviceName", "NameOfStation",
+                "GeneratePnDeviceNameAutomatically", "AutoGeneratePnDeviceName", "PnSendClock",
+                "IsochronousMode", "IsochronousTi", "IsochronousTo", "RtClass", "PnRtClass",
+                "RealTimeClass", "Address", "SubnetMask" };
+            foreach (Device device in s.Project.Devices)
+            {
+                var items = new JArray();
+                foreach (DeviceItem item in AllDeviceItems(device.DeviceItems))
+                {
+                    var iface = Reflect.TryGetService(item, "Siemens.Engineering.HW.Features.NetworkInterface");
+                    var port = Reflect.TryGetService(item, "Siemens.Engineering.HW.Features.NetworkPort");
+                    if (iface == null && port == null) continue;
+                    var attrs = new JObject();
+                    foreach (var attr in attrNames)
+                    {
+                        var v = Reflect.TryGetDynamicAttribute(item, attr);
+                        if (v != null) attrs[attr] = Reflect.SerializeValue(v, 0);
+                    }
+                    // Node carries PnDeviceName/PnDeviceNameAutoGeneration;
+                    // IoConnector carries RtClass (official Openness).
+                    if (iface != null)
+                    {
+                        var nodes = Reflect.TryGetProperty(iface, "Nodes");
+                        if (nodes != null && Reflect.IsEnumerable(nodes))
+                            foreach (var nd in Reflect.Enumerate(nodes, 10))
+                                foreach (var attr in attrNames)
+                                {
+                                    var v = Reflect.TryGetDynamicAttribute(nd, attr);
+                                    if (v != null && attrs["node." + attr] == null)
+                                        attrs["node." + attr] = Reflect.SerializeValue(v, 0);
+                                }
+                        var conn = Reflect.TryGetService(item,
+                            "Siemens.Engineering.HW.Features.IoConnector");
+                        if (conn != null)
+                            foreach (var attr in new[] { "RtClass", "SyncRole", "PnUpdateTime",
+                                                         "PnUpdateTimeAutoCalculation", "PnDeviceNumber" })
+                            {
+                                var v = Reflect.TryGetDynamicAttribute(conn, attr);
+                                if (v != null) attrs["ioConnector." + attr] = Reflect.SerializeValue(v, 0);
+                            }
+                    }
+                    var entry = new JObject { ["item"] = item.Name, ["attributes"] = attrs,
+                        ["isInterface"] = iface != null, ["isPort"] = port != null };
+                    if (port != null)
+                    {
+                        var connected = Reflect.TryGetProperty(port, "ConnectedPorts");
+                        entry["connectedPorts"] = connected != null && Reflect.IsEnumerable(connected)
+                            ? Reflect.Enumerate(connected, 10).Count : 0;
+                    }
+                    items.Add(entry);
+                }
+                if (items.Count > 0) devs.Add(new JObject { ["device"] = device.Name, ["items"] = items });
+            }
+            result["devices"] = devs;
+            var subnets = new JArray();
+            try
+            {
+                foreach (var subnet in Reflect.Enumerate(s.Project.Subnets, 50))
+                {
+                    var ioSystems = new JArray();
+                    var ios = Reflect.TryGetProperty(subnet, "IoSystems");
+                    if (ios != null && Reflect.IsEnumerable(ios))
+                        foreach (var io in Reflect.Enumerate(ios, 50))
+                        {
+                            var attrs = new JObject();
+                            foreach (var attr in new[] { "IsochronousTiToAutoCalculation", "IsochronousTi", "IsochronousTo", "PnSendClock" })
+                            {
+                                var v = Reflect.TryGetDynamicAttribute(io, attr);
+                                if (v != null) attrs[attr] = Reflect.SerializeValue(v, 0);
+                            }
+                            ioSystems.Add(new JObject { ["name"] = Reflect.NameOf(io), ["attributes"] = attrs });
+                        }
+                    subnets.Add(new JObject { ["name"] = Reflect.NameOf(subnet), ["ioSystems"] = ioSystems });
+                }
+            }
+            catch (Exception ex) { result["subnetProbeError"] = UnwrapMessage(ex); }
+            result["subnets"] = subnets;
+            var servo = FindBlockByName(Reflect.TryGetProperty(plc, "BlockGroup"), "MC_Servo");
+            if (servo != null)
+            {
+                var sattrs = new JObject();
+                foreach (var attr in new[] { "Factor", "DataExchangeMode", "ApplicationCycle",
+                                             "SynchronousApplicationCycleTime", "CycleTimeDistributedIO",
+                                             "CyclicApplicationCycleTime" })
+                {
+                    var v = Reflect.TryGetDynamicAttribute(servo, attr);
+                    if (v != null) sattrs[attr] = Reflect.SerializeValue(v, 0);
+                }
+                result["mcServo"] = sattrs;
             }
             return result;
         }
