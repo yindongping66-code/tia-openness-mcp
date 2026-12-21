@@ -96,10 +96,11 @@ public sealed class WorkerClient : IAsyncDisposable
 
     private sealed record CoreResult(JsonNode? Result, List<string> Warnings);
 
-    public WorkerClient()
+    public WorkerClient(bool remoteMode = false)
     {
         // 构造不启动 Worker、不抛错：发现/握手失败以结构化信封呈现，Server 保持可用。
-        Policy = ServerPolicy.FromEnvironment();
+        // remoteMode=true（HTTP 传输）时策略强制关闭在线/下载/强制，环境变量不能放宽。
+        Policy = ServerPolicy.FromEnvironment(remoteMode);
     }
 
     // ---------- 对外执行入口 ----------
@@ -196,7 +197,9 @@ public sealed class WorkerClient : IAsyncDisposable
         try
         {
             using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            waitCts.CancelAfter(timeout);
+            // 排队等待有独立上限（TIA_MCP_QUEUE_TIMEOUT_SEC，未配置时等于总超时）；
+            // 客户端断开只取消排队等待，不影响已在途的 Worker 调用。
+            waitCts.CancelAfter(TimeSpan.FromSeconds(Policy.QueueTimeoutSec));
             try
             {
                 await _gate.WaitAsync(waitCts.Token);
@@ -208,8 +211,10 @@ public sealed class WorkerClient : IAsyncDisposable
                 if (ct.IsCancellationRequested)
                     throw new TiaErrorException("CANCELLED",
                         "调用在发送给 Worker 前被取消，未执行。", retryable: true);
-                throw new TiaErrorException("DEADLINE_EXCEEDED",
-                    $"排队等待超过 {Policy.TimeoutSec} 秒，未发送、未执行。", retryable: true);
+                throw new TiaErrorException("QUEUE_TIMEOUT",
+                    $"排队等待超过 {Policy.QueueTimeoutSec} 秒（TIA_MCP_QUEUE_TIMEOUT_SEC），未发送、未执行。",
+                    retryable: true,
+                    details: new JsonObject { ["queueTimeoutSec"] = Policy.QueueTimeoutSec });
             }
 
             if (ct.IsCancellationRequested)

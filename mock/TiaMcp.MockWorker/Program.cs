@@ -80,6 +80,12 @@ while ((line = await stdin.ReadLineAsync()) is not null)
     }
     try
     {
+        // 测试专用：TIA_MCP_MOCK_DELAY_MS 让每次调用（握手除外）延迟，
+        // 用于验证 Server 串行门/队列超时。生产 Mock 部署不要设置。
+        if (method != "handshake"
+            && int.TryParse(Environment.GetEnvironmentVariable("TIA_MCP_MOCK_DELAY_MS"), out var delayMs)
+            && delayMs > 0)
+            await Task.Delay(delayMs);
         var p = req?["params"] as JsonObject ?? new JsonObject();
         WriteResponse(id, host.Handle(method, p));
     }
