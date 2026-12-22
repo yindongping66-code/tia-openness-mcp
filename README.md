@@ -1,7 +1,9 @@
 # TIA Portal Openness MCP（v0.2.0-dev）
 
-用 MCP（Model Context Protocol）驱动 Siemens TIA Portal 工程自动化的网关：**提示词规划 → 工程上下文 → 硬件/网络/工艺对象/PLC/HMI 组态 → SCL 生成 → 编译回错 → 计划确认与回滚**。
+本地 agent 直接用的 Siemens TIA Portal MCP：agent 在装有博图的同一台 Windows 电脑上以 stdio 子进程拉起本 Server，驱动 TIA Portal 工程自动化：**提示词规划 → 工程上下文 → 硬件/网络/工艺对象/PLC/HMI 组态 → SCL 生成 → 编译回错 → 计划确认与回滚**。
 
+> **本地使用**：本仓库只提供本地 stdio MCP（Claude Code / Codex / Cursor 等本地 agent 直接接入），不包含 HTTP 远程服务、常驻服务或远程控制电脑的功能。
+>
 > **状态诚实声明**：v0.2.0-dev 真实 Worker 仍以 TIA Portal **V20** 为目标；V21/V21.1 是模块化程序集架构断点，需要独立双宿主适配，本分支不宣称 V21 真实支持。覆盖范围见 [`docs/API覆盖矩阵.md`](docs/API覆盖矩阵.md)，安全边界见 [`docs/安全模型.md`](docs/安全模型.md)。Mock 结果全程标注，不能当作真实 TIA 证据。
 
 GitHub：<https://github.com/yindongping66-code/tia-openness-mcp> ｜ 发布包：[Releases](../../releases/latest)
@@ -70,7 +72,7 @@ tia-openness-mcp/
 ├─ src/TiaMcp.Server/       MCP Server（net10.0）
 │   ├─ Program.cs           stdio host + 日志强制 stderr
 │   ├─ WorkerClient.cs      Worker 子进程管理 + JSON-RPC + 超时
-│   ├─ TiaTools.cs          29 个 MCP 工具（tia_*）
+│   ├─ TiaTools.cs          31 个 MCP 工具（tia_*）
 │   ├─ TiaPrompts.cs        9 个 prompts
 │   └─ TiaResources.cs      capabilities/policy/SCL/safety/session resources
 ├─ src/TiaMcp.Worker/       Openness Worker（net48 / x64）
@@ -143,6 +145,21 @@ pwsh -File scripts\package.ps1 -Version 0.2.0-dev
 }
 ```
 
+Claude Code（项目根目录 `.mcp.json`，结构同上）或命令行：
+
+```powershell
+claude mcp add tia-portal-v20 -- C:\Tools\tia-openness-mcp\app\TiaMcp.Server.exe
+```
+
+Codex（`~/.codex/config.toml`）：
+
+```toml
+[mcp_servers.tia-portal-v20]
+command = 'C:\Tools\tia-openness-mcp\app\TiaMcp.Server.exe'
+args = []
+env = { TIA_MCP_WORKER = 'C:\Tools\tia-openness-mcp\app\TiaMcp.Worker.exe', TIA_MCP_TIMEOUT_SEC = '600' }
+```
+
 `env` 两项都可省略（Server 默认拉起同目录 `TiaMcp.Worker.exe`，超时默认 600 秒）。更完整的 Host 配置（Python/Node SDK、原生 JSON-RPC）见 [`docs/部署与调用说明.md`](docs/部署与调用说明.md)。
 
 > 源码调试布局：`command` 指向 `src\TiaMcp.Server\bin\Debug\net10.0\TiaMcp.Server.exe`，`TIA_MCP_WORKER` 指向 `src\TiaMcp.Worker\bin\Debug\net48\TiaMcp.Worker.exe`（需要本机有 .NET 10 运行时，或设 `DOTNET_ROOT`）。把 `TIA_MCP_WORKER` 换成 MockWorker 的 exe 即可在没装 TIA 的环境里联调。
@@ -161,7 +178,7 @@ pwsh -File scripts\package.ps1 -Version 0.2.0-dev
 | `TIA_MCP_SANDBOX` | `project_open` 副本存放根目录 | `%LOCALAPPDATA%\TiaMcp\sessions` |
 | `TIA_OPENNESS_DIR` | Openness DLL 目录（Worker） | `...\Portal V20\PublicAPI\V20` |
 
-## 工具（29 个）
+## 工具（31 个）
 
 | 工具 | 作用 |
 |---|---|
@@ -182,6 +199,8 @@ pwsh -File scripts\package.ps1 -Version 0.2.0-dev
 | `tia_export_block(session_id, block_name, plc?)` | 导出块 SimaticML XML（读现有逻辑） |
 | `tia_generate_from_scl(session_id, source_name, scl, overwrite=false, plc?)` | **核心**：SCL 外部源 → 生成块；默认拒绝覆盖同名块并返回 `conflicts`；`overwrite=true` 时先把旧块导出 XML 备份到 `sessions/<sid>/backups/` 并在 `backups` 中返回路径，备份失败则中止覆盖 |
 | `tia_compile(session_id, block_name?, plc?)` | 编译（整 PLC 或单块）→ state/errorCount/messages |
+| `tia_hardware_catalog_find(query, limit?)` | 按订货号/名称查硬件目录，返回 TypeIdentifier |
+| `tia_probe_to_network(session_id)` | 只读探测 TO 参数路径/当前值与网络接口、IoSystem、节点、IoConnector、MC_Servo 属性 |
 | `tia_project_save(session_id)` | 保存项目 |
 | `tia_project_close(session_id, save=true)` | 关闭项目、释放会话 |
 

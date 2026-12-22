@@ -2,6 +2,8 @@
 
 ## 0.2.0-dev（未发布）
 
+- 本地化：移除 HTTP 传输/远程模式，仓库只保留本地 agent 以 stdio 直接接入的完整博图 MCP（31 个工具）；README 补 Claude Code / Codex 本地配置示例。
+
 - 新增 Server↔Worker 协议 v2：握手/capabilities、显式 Mock 策略、结构化信封与错误、有界队列、超时未知结果冻结、Worker 崩溃重启、operationId/幂等键/deadline。
 - 新增策略层：只读模式、允许根目录、复制/输入大小上限、在线/下载/强制默认关闭、Safety/F 域写入与安全下载硬拒绝。
 - 新增 MCP prompts/resources 与工具：capabilities、session list、project context、硬件/网络/工艺对象/驱动/HMI/库清单、通用对象浏览/属性读取、operation plan/apply/status/rollback。

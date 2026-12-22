@@ -25,41 +25,28 @@ public sealed class ServerPolicy
     public int PlanTtlSec { get; private init; }
     public int TimeoutSec { get; private init; }
     public int MaxResponseKb { get; private init; }
-    /// <summary>传输方式：stdio（默认，本地 Host 拉起）或 http（远程模式，见 HttpTransport）。</summary>
-    public string Transport { get; private init; } = "stdio";
-    /// <summary>远程（HTTP）模式：在线/下载/强制被强制关闭，环境变量不能放宽。</summary>
-    public bool RemoteMode { get; private init; }
-    /// <summary>串行门排队等待上限（秒）；未配置时等于 TimeoutSec，保持 stdio 旧行为。</summary>
-    public int QueueTimeoutSec { get; private init; }
 
     public long MaxInputBytes => (long)MaxInputKb * 1024;
     public long MaxResponseBytes => (long)MaxResponseKb * 1024;
     /// <summary>单条 Worker 请求行上限：文本输入上限 + 元数据余量。</summary>
     public long MaxRequestBytes => MaxInputBytes + 256 * 1024;
 
-    public static ServerPolicy FromEnvironment(bool remoteMode = false)
+    public static ServerPolicy FromEnvironment() => new()
     {
-        var timeoutSec = EnvInt("TIA_MCP_TIMEOUT_SEC", 600, 1, 86_400);
-        return new ServerPolicy
-        {
-            AllowMock = EnvBool("TIA_MCP_ALLOW_MOCK"),
-            ReadOnly = EnvBool("TIA_MCP_READ_ONLY"),
-            AllowedRoots = ParseRoots(Environment.GetEnvironmentVariable("TIA_MCP_ALLOWED_ROOTS")),
-            MaxProjectCopyMb = EnvInt("TIA_MCP_MAX_PROJECT_COPY_MB", 2048, 1, 1_048_576),
-            MaxInputKb = EnvInt("TIA_MCP_MAX_INPUT_KB", 1024, 1, 65_536),
-            AllowOnline = !remoteMode && EnvBool("TIA_MCP_ALLOW_ONLINE"),
-            AllowDownload = !remoteMode && EnvBool("TIA_MCP_ALLOW_DOWNLOAD"),
-            AllowForce = !remoteMode && EnvBool("TIA_MCP_ALLOW_FORCE"),
-            SessionTtlMin = EnvInt("TIA_MCP_SESSION_TTL_MIN", 240, 1, 100_080),
-            MaxQueue = EnvInt("TIA_MCP_MAX_QUEUE", 8, 0, 1024),
-            PlanTtlSec = EnvInt("TIA_MCP_PLAN_TTL_SEC", 900, 10, 86_400),
-            TimeoutSec = timeoutSec,
-            MaxResponseKb = EnvInt("TIA_MCP_MAX_RESPONSE_KB", 16_384, 64, 262_144),
-            Transport = remoteMode ? "http" : "stdio",
-            RemoteMode = remoteMode,
-            QueueTimeoutSec = EnvInt("TIA_MCP_QUEUE_TIMEOUT_SEC", timeoutSec, 1, 86_400)
-        };
-    }
+        AllowMock = EnvBool("TIA_MCP_ALLOW_MOCK"),
+        ReadOnly = EnvBool("TIA_MCP_READ_ONLY"),
+        AllowedRoots = ParseRoots(Environment.GetEnvironmentVariable("TIA_MCP_ALLOWED_ROOTS")),
+        MaxProjectCopyMb = EnvInt("TIA_MCP_MAX_PROJECT_COPY_MB", 2048, 1, 1_048_576),
+        MaxInputKb = EnvInt("TIA_MCP_MAX_INPUT_KB", 1024, 1, 65_536),
+        AllowOnline = EnvBool("TIA_MCP_ALLOW_ONLINE"),
+        AllowDownload = EnvBool("TIA_MCP_ALLOW_DOWNLOAD"),
+        AllowForce = EnvBool("TIA_MCP_ALLOW_FORCE"),
+        SessionTtlMin = EnvInt("TIA_MCP_SESSION_TTL_MIN", 240, 1, 100_080),
+        MaxQueue = EnvInt("TIA_MCP_MAX_QUEUE", 8, 0, 1024),
+        PlanTtlSec = EnvInt("TIA_MCP_PLAN_TTL_SEC", 900, 10, 86_400),
+        TimeoutSec = EnvInt("TIA_MCP_TIMEOUT_SEC", 600, 1, 86_400),
+        MaxResponseKb = EnvInt("TIA_MCP_MAX_RESPONSE_KB", 16_384, 64, 262_144)
+    };
 
     private static bool EnvBool(string name)
     {
@@ -114,9 +101,6 @@ public sealed class ServerPolicy
         ["forceExecution"] = "disabled-this-run",
         ["safetyWrite"] = "hard-denied",
         ["safetyDownload"] = "hard-denied",
-        ["transport"] = Transport,
-        ["remoteMode"] = RemoteMode,
-        ["queueTimeoutSec"] = QueueTimeoutSec,
         ["sessionTtlMin"] = SessionTtlMin,
         ["maxQueue"] = MaxQueue,
         ["planTtlSec"] = PlanTtlSec,
