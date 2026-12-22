@@ -4,3 +4,6 @@ obj/
 *.user
 *.suo
 dist/
+# v0.2 protocol test artifacts
+tests/_tmp_projects/
+__pycache__/
