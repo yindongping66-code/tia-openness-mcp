@@ -1,4 +1,4 @@
-# TIA Portal Openness MCP（v0.2.0-dev）
+# TIA Portal Openness MCP（v0.2.0）
 
 本地 agent 直接用的 Siemens TIA Portal MCP：agent 在装有博图的同一台 Windows 电脑上以 stdio 子进程拉起本 Server，驱动 TIA Portal 工程自动化：**提示词规划 → 工程上下文 → 硬件/网络/工艺对象/PLC/HMI 组态 → SCL 生成 → 编译回错 → 计划确认与回滚**。
 
@@ -10,11 +10,21 @@ GitHub：<https://github.com/yindongping66-code/tia-openness-mcp> ｜ 发布包�
 
 > 写 SCL / 接模型时的规则与提示词：见 [`docs/SCL编写规范与编译修错提示词.md`](docs/SCL编写规范与编译修错提示词.md)。
 
+## 一键安装（推荐）
+
+前提：Windows x64、交互式桌面会话、已安装 **TIA Portal V20**、当前用户在 `Siemens TIA Openness` 组（加组后需注销重登）。在 PowerShell 里执行一条命令（免管理员，装到 `%LOCALAPPDATA%\tia-openness-mcp`，自动检测博图/Openness 并注册到 Claude Code / Codex）：
+
+```powershell
+irm https://raw.githubusercontent.com/yindongping66-code/tia-openness-mcp/main/install.ps1 | iex
+```
+
+脚本优先下载 Release 预编译包（Server/MockWorker 自包含 + 预编译 Worker，不含 Siemens 程序集），下不到则自动源码构建。首次真机运行会弹「Openness 访问」确认，点【全部确定】。卸载：删除 `%LOCALAPPDATA%\tia-openness-mcp` 并从 agent 配置删除 `tia` 一节。
+
 ## 安装（从 GitHub）
 
-**方式 A：直接下载发布包（推荐，目标机不用编译、不用装 .NET 10）**
+**方式 A：直接下载发布包（目标机不用编译、不用装 .NET 10）**
 
-1. 到 [Releases](../../releases/latest) 下载 `tia-openness-mcp-v0.2.0-dev-win-x64.zip`（约 36 MB：含 self-contained Server、Openness Worker、MockWorker、脚本与文档）。
+1. 到 [Releases](../../releases/latest) 下载 `tia-openness-mcp-v0.2.0-win-x64.zip`（含 self-contained Server、Openness Worker、MockWorker、脚本与文档）。
 2. 解压到任意目录，例如 `C:\Tools\tia-openness-mcp`。
 3. 把 `app\` 配进 MCP Host（见下方「接入 MCP Host」）。首次真机运行前先看 `docs/部署与调用说明.md` 2.1 节「Openness 访问授权」。
 4. 自检（在解压目录执行）：
@@ -32,7 +42,7 @@ git clone https://github.com/yindongping66-code/tia-openness-mcp.git
 cd tia-openness-mcp
 dotnet build TiaOpennessMcp.sln          # 需 .NET 10 SDK（Server）+ .NET 8 SDK（MockWorker）
 pwsh -File scripts\smoke-mcp.ps1         # mock 冒烟
-pwsh -File scripts\package.ps1           # 打发布包 dist\tia-openness-mcp-v0.2.0-dev-win-x64.zip
+pwsh -File scripts\package.ps1           # 打发布包 dist\tia-openness-mcp-v0.2.0-win-x64.zip
 ```
 
 > 环境要求：Windows x64 + 交互式桌面会话 + TIA Portal V20 + 当前用户在 `Siemens TIA Openness` 组（加组后需注销重登）。详见 [`docs/部署与调用说明.md`](docs/部署与调用说明.md)。
