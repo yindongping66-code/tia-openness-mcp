@@ -1,5 +1,5 @@
 # TIA Portal Openness MCP（v0.2.0）
-
+[![M8ven Score](https://m8ven.ai/badge/mcp/yindongping66-code-tia-openness-mcp-x2ed32?v=e4ccc6e1baee77269a69e358b0be017a)](https://m8ven.ai/mcp/yindongping66-code-tia-openness-mcp-x2ed32?s=readme)
 本地 agent 直接用的 Siemens TIA Portal MCP：agent 在装有博图的同一台 Windows 电脑上以 stdio 子进程拉起本 Server，驱动 TIA Portal 工程自动化：**提示词规划 → 工程上下文 → 硬件/网络/工艺对象/PLC/HMI 组态 → SCL 生成 → 编译回错 → 计划确认与回滚**。
 
 > **本地使用**：本仓库只提供本地 stdio MCP（Claude Code / Codex / Cursor 等本地 agent 直接接入），不包含 HTTP 远程服务、常驻服务或远程控制电脑的功能。
